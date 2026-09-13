@@ -1,0 +1,24 @@
+# ---- secrets: NEVER commit ----
+.env
+.env.*
+!.env.example
+
+# ---- client PII ----
+# Softcon exports (client names, phone numbers, balances),
+# call transcripts + promises, and captured webhook payloads.
+data/
+*.db
+sample_outstanding.csv
+*outstanding*.csv
+*.numbers
+
+# ---- local environment ----
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+.DS_Store
+
+# machine-local editor/tool state
+.claude/settings.local.json
