@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% from "_macros.html" import stamp %}
+{% block title %}Calling round · Aura collections{% endblock %}
+{% block content %}
+{% set b = detail.batch %}
+{% set finished = b.status != "running" and not detail.counts.get("dialing") %}
+<a class="backlink" href="/">← Call queue</a>
+<section class="pagehead">
+  <div>
+    <h1>Calling round</h1>
+    <p class="sub">Started {{ b.created_at|dt }} · {{ b.size }} {{ "party" if b.size == 1 else "parties" }}{% if b.test_number %} · test calls to {{ b.test_number|phone }}{% endif %}</p>
+  </div>
+  <div class="headactions">
+    <span class="tag status-{{ b.status }}" id="batch-status">{{ b.status|bstatus }}</span>
+    {% if b.status == "running" %}
+    <form method="post" action="/batches/{{ b.id }}/cancel"><button class="btn danger">Stop remaining calls</button></form>
+    {% endif %}
+  </div>
+</section>
+
+<div class="table-wrap">
+  <table id="batch" data-status-url="/batches/{{ b.id }}/status.json" data-finished="{{ 'true' if finished else 'false' }}">
+    <thead><tr><th class="num">#</th><th>Party</th><th>Status</th><th>Result</th><th class="num">Length</th></tr></thead>
+    <tbody>
+      {% for a in detail.attempts %}
+      <tr id="att-{{ a.id }}" data-status="{{ a.status }}">
+        <td class="num muted">{{ loop.index }}</td>
+        <td><a class="party" href="/parties/{{ a.party_id }}">{{ a.display_name }}</a></td>
+        <td class="st"><span class="dot s-{{ a.status }}"></span>{{ a.status|status }}</td>
+        <td class="res">
+          {% if a.status == "completed" %}{{ stamp(a.outcome, a.promise_date) }}
+          {% elif a.status == "skipped" %}<span class="muted">{{ a.skip_reason|reasons }}</span>
+          {% elif a.status == "failed" %}<span class="err">{{ (a.error or "Couldn't start the call")[:160] }}</span>
+          {% elif a.status == "no_result" %}<span class="muted">No result came back from Sarvam</span>
+          {% endif %}
+        </td>
+        <td class="num dur">{% if a.duration %}{{ a.duration|round|int }}s{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if not finished %}<p class="hint">This page updates by itself. You can leave it; calls carry on.</p>{% endif %}
+{% endblock %}

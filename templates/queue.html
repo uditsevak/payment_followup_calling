@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{% from "_macros.html" import age %}
+{% block title %}Call queue · Aura collections{% endblock %}
+{% block content %}
+<section class="pagehead">
+  <div>
+    <h1>Call queue</h1>
+    <p class="sub">
+      {% for i in imports %}{{ i.salesperson }} · export of {{ i.export_date|d }}{% if not loop.last %}; {% endif %}{% else %}No export uploaded yet.{% endfor %}
+    </p>
+  </div>
+  <a class="btn" href="/imports">Upload this week's export</a>
+</section>
+
+{% if not imports %}
+<section class="empty sheet">
+  <h2>Start with this week's export</h2>
+  <p>Upload a salesperson's Softcon “Outstanding Payment Details” report as a CSV file. The queue is built from it.</p>
+  <a class="btn primary" href="/imports">Upload export</a>
+</section>
+{% else %}
+
+<section class="totals" aria-label="Totals">
+  <div>
+    <div class="fig">{{ kpis.overdue|inr }}</div>
+    <div class="fig-label">Overdue across {{ kpis.parties }} parties</div>
+  </div>
+  <div>
+    <div class="fig">{{ kpis.callable_collectable|inr }}</div>
+    <div class="fig-label">Collectable from parties we can call</div>
+  </div>
+  <div>
+    <div class="fig">{{ kpis.callable }}</div>
+    <div class="fig-label">Can be called now{% if not hours_open and not test_number %} · outside calling hours{% endif %}</div>
+  </div>
+  <div>
+    <div class="fig">{% if kpis.kept_rate is none %}—{% else %}{{ kpis.kept_rate }}%{% endif %}</div>
+    <div class="fig-label">Promises kept · {{ kpis.promises_kept }} kept, {{ kpis.promises_broken }} broken, {{ kpis.promises_open }} open</div>
+  </div>
+</section>
+
+<section class="vat-wrap" aria-label="Collectable money by how overdue it is">
+  <div class="vat">
+    {% for b, amt in aging %}{% if amt > 0 %}<span class="b-{{ b }}" style="flex-grow: {{ amt|round|int }}" title="{{ b|bucket }} overdue: {{ amt|inr }}"></span>{% endif %}{% endfor %}
+  </div>
+  <ul class="legend">
+    {% for b, amt in aging %}<li><span class="swatch b-{{ b }}"></span>{{ b|bucket }} <span class="mono">{{ amt|inr }}</span></li>{% endfor %}
+  </ul>
+</section>
+
+<form method="post" action="/batches/confirm" id="pick-form" data-max="{{ config.MAX_BATCH_SIZE }}">
+  <section class="block">
+    <div class="blockhead">
+      <h2>Ready to call <span class="count">{{ callable_rows|length }}</span></h2>
+      <p class="hint">Ranked by collectable amount, weighted by how long it has been overdue.</p>
+    </div>
+    {% if callable_rows %}
+    <div class="table-wrap">
+      <table class="queue">
+        <thead>
+          <tr>
+            <th class="pick-col"><input type="checkbox" id="pick-all" aria-label="Select all"></th>
+            <th>Party</th>
+            <th class="num">Collectable</th>
+            <th class="num">Overdue bills</th>
+            <th>Oldest overdue</th>
+            <th class="num">Priority</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in callable_rows %}
+          <tr>
+            <td class="pick-col"><input type="checkbox" class="pick" name="party_ids" value="{{ r.party_id }}" data-amount="{{ r.collectable_amount }}" aria-label="Select {{ r.display_name }}"></td>
+            <td><a class="party" href="/parties/{{ r.party_id }}">{{ r.display_name }}</a> <span class="muted small">{{ r.area }}</span></td>
+            <td class="num">{{ r.collectable_amount|inr }}</td>
+            <td class="num">{{ r.overdue_bill_count }}</td>
+            <td>{{ age(r.bucket, r.oldest_days) }}</td>
+            <td class="num" title="{{ r.collectable_amount|inr }} × age weight {{ r.age_weight }}">{{ r.priority_score|num }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="actionbar">
+      <span id="pick-summary">Select parties to call.</span>
+      <button class="btn primary" id="pick-go" disabled>Review calls</button>
+    </div>
+    {% else %}
+    <p class="empty-inline">Nobody can be called right now. The groups below say why.</p>
+    {% endif %}
+  </section>
+</form>
+
+<section class="block">
+  <div class="blockhead"><h2>Can't be called right now</h2></div>
+  {% for reason, rows in groups %}
+  <details class="group">
+    <summary><span>{{ reason|reason }}</span><span class="count">{{ rows|length }}</span></summary>
+    <div class="table-wrap flat">
+      <table>
+        <thead><tr><th>Party</th><th class="num">Collectable</th><th class="num">Not yet due</th><th>Also</th></tr></thead>
+        <tbody>
+          {% for r in rows %}
+          <tr>
+            <td><a class="party" href="/parties/{{ r.party_id }}">{{ r.display_name }}</a></td>
+            <td class="num">{{ r.collectable_amount|inr }}</td>
+            <td class="num">{{ r.not_yet_due_amount|inr }}</td>
+            <td class="muted small">{{ r.reasons|reject("equalto", reason)|list|reasons }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% else %}
+  <p class="empty-inline">Everyone in the current export can be called.</p>
+  {% endfor %}
+</section>
+
+{% if owes %}
+<section class="block">
+  <div class="blockhead">
+    <h2>We owe them <span class="count">{{ owes|length }}</span></h2>
+    <p class="hint">Unapplied advances and returns. These need a refund or an adjustment, not a reminder call.</p>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Party</th><th class="num">Owed to them</th><th class="num">Returns</th><th>Area</th></tr></thead>
+      <tbody>
+        {% for r in owes %}
+        <tr>
+          <td><a class="party" href="/parties/{{ r.party_id }}">{{ r.display_name }}</a></td>
+          <td class="num">{{ (-r.net_outstanding)|inr }}</td>
+          <td class="num">{{ r.credit_note_value|inr }}</td>
+          <td class="muted">{{ r.area }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if batches %}
+<section class="block">
+  <div class="blockhead"><h2>Recent calling rounds</h2></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Started</th><th class="num">Parties</th><th class="num">Completed</th><th class="num">Skipped</th><th>Status</th></tr></thead>
+      <tbody>
+        {% for b in batches %}
+        <tr>
+          <td><a href="/batches/{{ b.id }}">{{ b.created_at|dt }}</a>{% if b.test_number %} <span class="tag test">Test</span>{% endif %}</td>
+          <td class="num">{{ b.size }}</td>
+          <td class="num">{{ b.completed or 0 }}</td>
+          <td class="num">{{ b.skipped or 0 }}</td>
+          <td><span class="tag status-{{ b.status }}">{{ b.status|bstatus }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

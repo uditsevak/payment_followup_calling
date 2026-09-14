@@ -1,118 +1,138 @@
-"""Ties the pieces together. Plain functions (no web framework) so the whole flow
-stays unit-testable; service.py and cron just call into these.
+"""Start one queued call, and record its result when Sarvam's webhook arrives.
 
-Sarvam is asynchronous, so a call has two halves:
-    dispatch_*  -> dial, remember attempt_id -> client
-    record_result -> webhook arrives, extract outcome, schedule the next step
-
-Daily flow:
-    parse latest CSV -> callable clients
-    build_call_list (respects promises/retries/handoffs) -> due today
-    [approval gate — caller passes only the approved subset]
-    dispatch_batch(...)            ... later ...  record_result(...) per webhook
+Plain functions over a db connection. worker.py (batches), dial.py and app.py call these.
 """
 from __future__ import annotations
 import os
 import uuid
-from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
+
+import requests
 
 import agent
+import db
 import extract
-import parse
 import schedule as s
 import voice
-from store import Store
-
-# calling window (India), local time
-CALL_START = time(9, 0)
-CALL_END = time(21, 0)
 
 
-def within_calling_hours(now: datetime | None = None) -> bool:
-    now = now or datetime.now()
-    return CALL_START <= now.time() <= CALL_END
+def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
+             webhook_url: str | None = None) -> str:
+    """Dial a queued attempt; returns Sarvam's attempt_id.
 
+    test_number: "" for a real call, otherwise every call goes to that number.
+    Raises on failure (the attempt is marked failed first).
+    """
+    rows = db.current_rows(conn, attempt["party_id"])
+    if not rows:
+        raise ValueError("party is not in the current export")
+    row = rows[0]
+    number = test_number or row["primary_phone"]
+    if not number:
+        raise ValueError("party has no dialable phone")
 
-@dataclass
-class CallReport:
-    """Result of a completed call (built when the webhook lands)."""
-    name: str
-    outcome: str
-    next_status: str
-    next_date: date | None
-    alert: bool
-    transcript: str
-
-
-def due_today(csv_path: str, store: Store, today: date) -> list:
-    callable_, _ = parse.split_callable(parse.parse(csv_path))
-    return s.build_call_list(callable_, store.schedule_state(), today)
-
-
-# ------------------------------------------------------------------ half 1: dial
-def dispatch_one(due, provider: voice.Provider, store: Store, today: date,
-                 webhook_url: str = "") -> str:
-    """Start one call. Returns the provider's attempt_id."""
-    rendered = agent.render(agent.context_from_due(due))
-    # Correlation id. It goes in webhook metadata ONLY — Sarvam echoes metadata
-    # back untouched, and rejects any agent_variable not declared on the agent.
+    rendered = agent.render(agent.context_from_snapshot(row["display_name"], row))
     call_ref = uuid.uuid4().hex[:12]
     req = voice.CallRequest(
-        to_number=_e164(due.phone),
+        to_number=e164(number),
         variables=rendered["variables"],
         first_message=rendered["first_message"],
-        webhook_url=webhook_url or os.getenv("SARVAM_WEBHOOK_URL", ""),
-        metadata={"client_name": due.name, "attempt_no": due.attempt_no, "call_ref": call_ref},
+        webhook_url=os.getenv("SARVAM_WEBHOOK_URL", "") if webhook_url is None else webhook_url,
+        # Sarvam echoes metadata back untouched; call_ref lets the webhook find this attempt
+        metadata={"call_ref": call_ref, "attempt": attempt["id"], "party_id": row["party_id"],
+                  "test": bool(test_number)},
     )
-    attempt_id = provider.start_call(req)
-    store.mark_dispatched(attempt_id, due.name, due.phone, due.attempt_no, today,
-                          call_ref=call_ref)
+    db.mark_attempt(conn, attempt["id"], status="dialing", call_ref=call_ref, dialed_number=req.to_number,
+                    test_mode=int(bool(test_number)), variables=rendered["variables"],
+                    dialed_at=datetime.now().isoformat(timespec="seconds"))
+    try:
+        attempt_id = provider.start_call(req)
+    except Exception as e:
+        db.mark_attempt(conn, attempt["id"], status="failed", error=str(e)[:2000],
+                        completed_at=datetime.now().isoformat(timespec="seconds"))
+        raise
+    db.mark_attempt(conn, attempt["id"], attempt_id=attempt_id)
     return attempt_id
 
 
-def dispatch_batch(due_calls, provider: voice.Provider, store: Store, today: date,
-                   webhook_url: str = "") -> list[str]:
-    """Dial an approved batch. Caller is responsible for the approval gate."""
-    return [dispatch_one(d, provider, store, today, webhook_url) for d in due_calls]
+def record_webhook(conn, payload: dict, now: datetime | None = None) -> dict | None:
+    """Store a finished call. None = not a call we placed. Safe against Sarvam's retries."""
+    now = now or datetime.now()
+    result = voice.parse_sarvam_webhook(payload)
+    att = db.find_attempt(conn, attempt_id=result.attempt_id,
+                          call_ref=str(result.metadata.get("call_ref") or ""))
+    if att is None:
+        return None
+
+    oc = outcome_of(result, now.date())
+    transcript = [{"role": t.get("role"), "en": t.get("en_text"), "indic": t.get("indic_text")}
+                  for t in payload.get("interaction_transcript") or [] if isinstance(t, dict)]
+    # atomic: a retried delivery finds the attempt already completed and changes nothing
+    first_delivery = db.mark_attempt(
+        conn, att["id"], only_if_status=("dialing", "no_result", "failed"),
+        status="completed", attempt_id=att["attempt_id"] or result.attempt_id or None,
+        outcome=oc.outcome, disposition=result.disposition,
+        promise_date=oc.promise_date.isoformat() if oc.promise_date else None,
+        summary=result.summary, transcript=transcript, call_status=result.status,
+        duration=result.duration, raw_payload=payload,
+        completed_at=now.isoformat(timespec="seconds"))
+    party = db.get_party(conn, att["party_id"])
+    report = {"duplicate": not first_delivery, "attempt": att["id"], "party_id": att["party_id"],
+              "party": party["display_name"], "outcome": oc.outcome, "promise_date": oc.promise_date,
+              "alert": oc.outcome in s.ALERT_FLAGS, "test_mode": bool(att["test_mode"])}
+    if not first_delivery:
+        return report
+
+    test = bool(att["test_mode"])
+    if oc.outcome == s.PROMISED and oc.promise_date:
+        snap = db.snapshot_for(conn, att["import_id"], att["party_id"])
+        db.create_promise(conn, att["party_id"], att["id"], oc.promise_date,
+                          snap["collectable_amount"] if snap else 0.0, test)
+    if not test:  # a test call to our own phone must never hold or flag the real party
+        note = f"{s.label(oc.outcome)} on call of {now:%d %b %Y}"
+        if oc.outcome == s.DISPUTED:
+            db.update_party(conn, att["party_id"], disputed=1, hold_reason=note)
+        elif oc.outcome in s.HOLD_OUTCOMES:
+            db.update_party(conn, att["party_id"], manual_hold=1, hold_reason=note)
+    return report
 
 
-# -------------------------------------------------------------- half 2: webhook
-def record_result(result: voice.CallResult, store: Store, today: date) -> CallReport | None:
-    """Called when the provider reports a finished call. None if we don't know it."""
-    p = store.take_pending(attempt_id=result.attempt_id,
-                           call_ref=str(result.metadata.get("call_ref") or ""))
-    if p is None:
-        return None                     # unknown/duplicate webhook — ignore safely
-    oc = _outcome_of(result, today)
-    na = store.record_outcome(p["name"], p["phone"], oc.outcome, p["attempt_no"], today,
-                              promise_date=oc.promise_date, transcript=result.transcript)
-    return CallReport(name=p["name"], outcome=oc.outcome, next_status=na.status,
-                      next_date=na.next_date, alert=oc.outcome in s.ALERT_FLAGS,
-                      transcript=result.transcript)
-
-
-def _outcome_of(result: voice.CallResult, today: date) -> extract.Outcome:
-    """Trust the agent's own disposition when it gives one; else read the transcript.
-
-    Sarvam returns call_disposition / promise_to_pay_date in output_agent_variables,
-    which beats keyword-matching messy Hindi. Transcript extraction stays the
-    fallback so an unrecognised (or missing) disposition can't drop the call.
-    """
+def outcome_of(result: voice.CallResult, today: date) -> extract.Outcome:
+    """Trust the agent's own disposition when it gives one; else read the transcript."""
     mapped = extract.from_disposition(result.disposition)
     if mapped is None:
         return extract.extract(result.transcript, result.answered, today)
-    promise = None
-    if mapped == s.PROMISED:
-        promise = extract.promise_from_text(result.promise_raw, today)
-        if promise is None:
-            # agent said "promise" but gave no parseable span — treat as no date
-            return extract.Outcome(s.REACHED_NO_DATE, note=f"disposition={result.disposition!r}")
-    return extract.Outcome(mapped, promise_date=promise,
-                           note=f"disposition={result.disposition!r}")
+    if mapped != s.PROMISED:
+        return extract.Outcome(mapped, note=f"disposition={result.disposition!r}")
+    promise = extract.promise_from_text(result.promise_raw, today)
+    if promise is None:
+        # "promise" with no parseable span: treat as no date
+        return extract.Outcome(s.REACHED_NO_DATE, note=f"disposition={result.disposition!r}")
+    return extract.Outcome(s.PROMISED, promise_date=promise, note=f"disposition={result.disposition!r}")
 
 
-def _e164(phone: str) -> str:
+def webhook_problem(url: str) -> str | None:
+    """Why a call's result would NOT reach the app, or None if the webhook is reachable.
+
+    The call still connects when this is wrong; only the result is lost. Check before dialling.
+    """
+    if not url:
+        return "SARVAM_WEBHOOK_URL is empty"
+    if "xxxx" in url:
+        return "SARVAM_WEBHOOK_URL is still the placeholder from .env.example"
+    if not url.endswith("/webhook/sarvam"):
+        return "SARVAM_WEBHOOK_URL must end with /webhook/sarvam"
+    health = url[: -len("/webhook/sarvam")] + "/health"
+    try:
+        r = requests.get(health, timeout=8, headers={"ngrok-skip-browser-warning": "true"})
+        if not (r.ok and "application/json" in r.headers.get("content-type", "") and r.json().get("ok")):
+            return f"{health} is not this app (HTTP {r.status_code}); is app.py running behind that ngrok URL?"
+    except requests.RequestException as e:
+        return f"cannot reach {health} ({e.__class__.__name__}); is ngrok running, and is that its current URL?"
+    return None
+
+
+def e164(phone: str) -> str:
     """Softcon stores bare 10-digit mobiles; telephony wants +91XXXXXXXXXX."""
     p = "".join(ch for ch in phone if ch.isdigit())
     if len(p) == 10:

@@ -2,7 +2,7 @@
 
 Sarvam's outbound API is ASYNCHRONOUS: starting a call returns an `attempt_id`
 and the transcript arrives later on our webhook. So the flow is deliberately
-split — `start_call` dials, and `service.py` feeds the result back in.
+split — `start_call` dials, and app.py's webhook feeds the result back in.
 
 Swap providers by adding one class here; nothing else in the codebase changes.
 """

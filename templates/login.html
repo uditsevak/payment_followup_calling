@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Log in · Aura collections{% endblock %}
+{% block body_class %}login-body{% endblock %}
+{% block header %}{% endblock %}
+{% block content %}
+<form method="post" action="/login" class="login sheet">
+  <div class="wordmark big"><span>Aura</span> collections</div>
+  <p class="sub">Payment follow-up calls for Aura Clothing.</p>
+  {% if not configured %}
+  <div class="flash error">Set DASHBOARD_PASSWORD in the .env file, then restart the app.</div>
+  {% elif error %}
+  <div class="flash error">{{ error }}</div>
+  {% endif %}
+  <input type="hidden" name="next" value="{{ next }}">
+  <label for="password">Password</label>
+  <input type="password" id="password" name="password" autocomplete="current-password" required autofocus>
+  <button class="btn primary">Log in</button>
+</form>
+{% endblock %}

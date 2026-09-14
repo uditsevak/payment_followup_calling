@@ -1,83 +1,129 @@
-# Aura Clothing — Hindi payment-reminder voice agent
+# Aura Clothing — payment follow-up calls
 
-Reads the weekly Softcon "Outstanding Payment Details" export, works out who is due a
-reminder, calls them through a Sarvam voice agent (Hindi, English numbers), and schedules
-the follow-up from what the customer said.
+Staff upload each salesperson's weekly Softcon "Outstanding Payment Details" export. The
+dashboard works out who is genuinely overdue and worth a call, ranks them, and a Sarvam voice
+agent calls the ones staff select, in Hindi. Each call's result (transcript, outcome, promise)
+comes back to that party's page.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `parse.py` | Softcon CSV export -> per-client dues; callable (mobile) vs manual follow-up |
-| `schedule.py` | Follow-up rules (promise / no date / no answer / dispute) + today's call list |
-| `store.py` | SQLite state (`followup.db`): dialled calls, attempts, promises, transcripts |
-| `agent.py` | Canonical agent prompt + per-call variables (`python3 agent.py` prints it) |
-| `voice.py` | Sarvam outbound-call API + webhook payload parsing |
-| `extract.py` | Agent disposition / transcript -> outcome + promise date |
-| `orchestrate.py` | Dispatch calls; record results when the webhook lands |
-| `service.py` | Webhook receiver (`POST /webhook/sarvam`) |
-| `dial.py` | Place one controlled call (dry run by default) |
+| `app.py` | The dashboard and the Sarvam webhook, one FastAPI app (`python3 app.py`) |
+| `templates/`, `static/` | Dashboard pages, styles, and the small amount of JavaScript |
+| `parse.py` | Reads the Softcon CSV: parties, phones, bills, export date, subtotal checks |
+| `snapshot.py` | Per-party rollup for one upload: collectable amount, age bucket, priority, exclusions |
+| `config.py` | Every threshold, each overridable from `.env` |
+| `db.py` | SQLite (`aura.db`): uploads as snapshots, parties, calls, promises, calling rounds |
+| `schedule.py` | Call outcomes, and whether a party can be called right now |
+| `agent.py` | The agent prompt (source of truth) and the per-call variables |
+| `voice.py` | Sarvam outbound-call API and webhook parsing |
+| `extract.py` | Turns Sarvam's disposition or the transcript into an outcome and promise date |
+| `orchestrate.py` | Starts one call; records its result when the webhook arrives |
+| `worker.py` | Runs a calling round in the background |
+| `dial.py` | Debugging: place one party's call to your own number |
+| `check_parser.py` | Regression check of the parser against the reference export |
 
-Never committed (see `.gitignore`): `.env`, the Softcon CSV exports, `followup.db`, `data/`.
+Never committed (see `.gitignore`): `.env`, Softcon exports, `aura.db`, `data/`.
 
 ## Setup
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env      # fill in every value
+cp .env.example .env        # then fill in every value
 ```
 
-Put the Softcon export in the project folder (default name `sample_outstanding.csv`,
-or pass `--csv`).
+Set `DASHBOARD_PASSWORD`, and set `SESSION_SECRET` to the output of
+`python3 -c "import secrets; print(secrets.token_hex(32))"`.
 
 ## Running
 
 Two terminals, both left running:
 
 ```bash
-python3 service.py        # webhook receiver on port 8080
-ngrok http 8080           # copy the https URL
+python3 app.py      # dashboard + webhook on port 8080
+ngrok http 8080     # copy the https URL
 ```
 
-Set in `.env` (the ngrok URL changes every restart on the free plan):
+Put that URL in `.env` as `SARVAM_WEBHOOK_URL=https://<ngrok-url>/webhook/sarvam`, then restart
+`app.py`. The app reads `.env` only when it starts, and the free ngrok URL changes every time
+ngrok restarts.
 
-```
-SARVAM_WEBHOOK_URL=https://<this-laptop's-ngrok-url>/webhook/sarvam
-```
+Open http://127.0.0.1:8080 (or the ngrok URL) and log in.
 
-`.env` is per machine. Never copy another laptop's `SARVAM_WEBHOOK_URL` — results would go
-to that machine.
+## Test mode: start here
 
-Place a call:
+With `TEST_DIAL_NUMBER=+91XXXXXXXXXX` in `.env`, every call rings that number instead of the
+customer, using the customer's real figures in the conversation. Every page shows a red banner.
+Test calls never create real promises or holds, and never count toward a party's cooldown or
+attempt limit.
+
+Remove `TEST_DIAL_NUMBER` and restart only when you mean to call real customers.
+
+## Using the dashboard
+
+1. **Uploads**: upload the export. You get the totals, any lines that didn't add up, and what
+   changed since that salesperson's previous upload.
+2. **Call queue**: "Ready to call" is ranked. Tick parties, then **Review calls**, then
+   **Call N parties**. At most 30 per round.
+3. **Calling round**: updates live. **Stop remaining calls** stops the ones not yet dialled.
+4. **Party page**: the account, bills, every call with its transcript (Hindi or English),
+   promises, and calling controls (do not call, on hold, disputed, snooze, phone numbers, notes).
+
+## How the numbers are worked out
+
+- A blank `Due` means the bill is still inside its 90-day credit period. It is never chased.
+- The agent asks for the **collectable** amount: `min(overdue, net)`, so returns are always netted.
+- Age buckets use the oldest overdue bill: 1–30 days (reminder tone), 31–90 (firm),
+  91–365 (escalated), over a year (final).
+- Priority is `collectable × age weight`. The weight uses rupee-weighted days overdue, capped at
+  500 days and reduced past two years, when recovery gets unlikely.
+- A party is **not called** when any of these apply: no phone; landline only; nothing overdue;
+  we owe them money; under ₹2,000 collectable; over ₹1,00,000 (the owner calls); do not call,
+  on hold or disputed; snoozed; a call already queued or ringing; called in the last 3 days;
+  gave no date in the last 7 days; a promised date not reached yet; 3 attempts in 14 days;
+  outside 9am–9pm.
+- After a call: a promise is recorded against its date. A dispute sets **Disputed**. Wanting a
+  person, a wrong number, a refusal or "already paid" sets **On hold**. Staff clear these on the
+  party page.
+- Each upload is a snapshot. Parties, calls, promises, flags, notes and numbers staff added carry
+  over; balances and everything computed from them are recalculated. On upload, open promises are
+  settled: **kept** if nothing collectable is left or the party dropped out of the export,
+  **broken** if the date passed and money is still owed. Uploads are separate per salesperson.
+- All thresholds live in `config.py` and can be overridden in `.env`.
+
+Check the parser against the reference export after any change to `parse.py` or `snapshot.py`:
 
 ```bash
-python3 dial.py +91XXXXXXXXXX --client DIVINE           # dry run: payload + webhook check
-python3 dial.py +91XXXXXXXXXX --client DIVINE --live    # dials
+python3 check_parser.py
 ```
-
-`dial.py` refuses `--live` unless the webhook check prints `OK`.
 
 ## Sarvam agent configuration
 
-- Variables (exactly these five): `customer_name`, `outstanding_amount`, `bill_count`,
-  `oldest_days`, `tone_instruction`
-- Output variables read from the webhook: `call_disposition`, `promise_to_pay_date`,
-  `call_summary`
-- No tools. Do not add `call_ref` as a variable (Sarvam rejects undeclared variables;
-  correlation uses webhook metadata).
-- Prompt: `python3 agent.py` prints the paste-ready greeting + instructions.
-- After editing the agent, publish it and set `SARVAM_APP_VERSION` to the new version.
+- **The prompt changed**: the agent now asks for the overdue amount and never mentions bills still
+  within term. Run `python3 agent.py`, paste the greeting and instructions into the agent, publish,
+  and set `SARVAM_APP_VERSION` to the new version.
+- Variables on the agent, exactly these five: `customer_name`, `outstanding_amount`,
+  `bill_count`, `oldest_days`, `tone_instruction`.
+- Output variables read from the webhook: `call_disposition`, `promise_to_pay_date`, `call_summary`.
+- No tools. Don't add `call_ref` as a variable; calls are matched through webhook metadata.
 
-## Troubleshooting: call came, no result
+## One call from the command line
 
-On the laptop that placed the call:
+```bash
+python3 dial.py --list
+python3 dial.py "PARTY NAME" --to +91XXXXXXXXXX          # dry run: payload + webhook check
+python3 dial.py "PARTY NAME" --to +91XXXXXXXXXX --live   # rings --to, recorded as a test call
+```
 
-1. Did `dial.py` print `webhook check : OK`? If not, it names the problem.
-2. ngrok shows `502 Bad Gateway` -> `service.py` isn't running on 8080.
-3. Nothing in the `service.py` terminal -> Sarvam posted elsewhere: stale ngrok URL or a
-   copied `.env`.
-4. `[webhook] UNMATCHED` -> the call was dialled with a different `followup.db`.
-   `curl localhost:8080/webhooks/latest` shows the payload.
-5. Lost a result? ngrok keeps it: open http://127.0.0.1:4040, select the
-   `POST /webhook/sarvam` request, press **Replay** once `service.py` is running.
+## Troubleshooting
+
+- **"Not started. Call results can't reach the dashboard"**: the message names the cause. Usually
+  ngrok restarted (new URL) or `app.py` isn't running behind it.
+- **ngrok shows `502 Bad Gateway`**: `app.py` isn't running on port 8080.
+- **A call shows "No result"**: no webhook arrived within 15 minutes. ngrok keeps the request: open
+  http://127.0.0.1:4040, select `POST /webhook/sarvam`, press **Replay**. Late results are still
+  recorded.
+- **Everyone is logged out after a restart**: set `SESSION_SECRET` in `.env`.
+- **A change to `.env` had no effect**: restart `app.py`.

@@ -1,91 +1,101 @@
-"""Follow-up decision rules (pure) + today's call-list builder.
+"""Call outcomes, and whether a party may be called right now.
 
-Kept free of I/O so the rules are testable without a DB or a phone provider.
-An outcome from a call maps to "when (if ever) do we call this client next".
+snapshot.py decides what the export alone says (no phone, nothing overdue, amount
+thresholds). This module adds what changes between imports: phones staff added, staff
+flags, snooze, calls in flight, cooldown, pending promises, and the attempt cap.
 """
 from __future__ import annotations
-from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-# tunables
-NO_DATE_CALLBACK_DAYS = 7   # talked but gave no date -> call back in a week
-PROMISE_BUFFER_DAYS = 1     # promised date + this -> call the day after
-RETRY_GAP_DAYS = 1          # no-answer -> try again next day
-MAX_ATTEMPTS = 3            # after this many no-answers, hand to staff
+import config
 
-# call outcomes
-PROMISED = "promised"            # gave a promise_date
+# Call outcomes. extract.py maps Sarvam's disposition / the transcript onto these.
+PROMISED = "promised"
 REACHED_NO_DATE = "reached_no_date"
-NO_ANSWER = "no_answer"          # incl. busy / voicemail left
-DISPUTED = "disputed"            # -> immediate alert
-WANTS_HUMAN = "wants_human"      # -> note + alert, no transfer
-CLAIMS_PAID = "claims_paid"      # -> drop; next export confirms
+NO_ANSWER = "no_answer"
+DISPUTED = "disputed"
+WANTS_HUMAN = "wants_human"
+CLAIMS_PAID = "claims_paid"
 WRONG_NUMBER = "wrong_number"
 REFUSED = "refused"
 
-# statuses we store per client
-SCHEDULED = "scheduled"  # will be auto-called again on next_date
-HANDOFF = "handoff"      # stop auto-calling, staff handles (flag says why)
-DONE = "done"            # nothing more to do (paid claim; export will confirm)
+ALERT_FLAGS = {DISPUTED, WANTS_HUMAN}                         # staff should look now
+HOLD_OUTCOMES = {WANTS_HUMAN, WRONG_NUMBER, REFUSED, CLAIMS_PAID}  # bot stops until staff clears the hold
+
+_PHONE_REASONS = ("no_phone", "landline_only")
+_COUNTED = {"dialing", "completed", "no_result"}              # reached the phone network
+_IN_FLIGHT = {"queued", "dialing"}
+
+REASON_LABELS = {
+    "no_phone": "No phone number",
+    "landline_only": "Landline only (can't be dialled)",
+    "not_yet_due": "Nothing past the credit term",
+    "owes_customer": "We owe them (negative balance)",
+    "below_threshold": f"Under ₹{config.MIN_COLLECTABLE:,.0f} collectable",
+    "high_value": f"Over ₹{config.HIGH_VALUE_THRESHOLD:,.0f}: owner calls personally",
+    "do_not_call": "Do not call",
+    "manual_hold": "On hold",
+    "disputed": "Disputed",
+    "snoozed": "Snoozed",
+    "in_progress": "Call queued or in progress",
+    "recent_attempt": f"Called in the last {config.COOLDOWN_DAYS} days",
+    "callback_later": f"Gave no date: calling back after {config.NO_DATE_CALLBACK_DAYS} days",
+    "promise_pending": "Promised date not reached",
+    "attempts_exhausted": f"{config.ATTEMPT_CAP} attempts in {config.ATTEMPT_WINDOW_DAYS} days",
+    "not_in_current_export": "Not in the latest export",
+    "outside_calling_hours": "Outside calling hours",
+    "cancelled": "Batch cancelled",
+    "app restarted": "App restarted before this call",
+}
 
 
-@dataclass
-class NextAction:
-    status: str
-    next_date: date | None
-    flag: str | None = None   # reason for handoff, or None
+def label(reason: str) -> str:
+    return REASON_LABELS.get(reason, reason.replace("_", " "))
 
 
-def next_action(outcome: str, today: date, promise_date: date | None = None,
-                attempt_no: int = 1) -> NextAction:
-    if outcome == PROMISED and promise_date:
-        return NextAction(SCHEDULED, promise_date + timedelta(days=PROMISE_BUFFER_DAYS))
-    if outcome in (PROMISED, REACHED_NO_DATE):  # promised w/o a date == no date
-        return NextAction(SCHEDULED, today + timedelta(days=NO_DATE_CALLBACK_DAYS))
-    if outcome == NO_ANSWER:
-        if attempt_no < MAX_ATTEMPTS:
-            return NextAction(SCHEDULED, today + timedelta(days=RETRY_GAP_DAYS))
-        return NextAction(HANDOFF, None, "no_answer_max")
-    if outcome == CLAIMS_PAID:
-        return NextAction(DONE, None, "claims_paid")
-    if outcome in (DISPUTED, WANTS_HUMAN, WRONG_NUMBER, REFUSED):
-        return NextAction(HANDOFF, None, outcome)
-    raise ValueError(f"unknown outcome: {outcome!r}")
+def effective_reasons(row: dict, attempts: list[dict], promises: list[dict], now: datetime,
+                      ignore_attempt_id: int | None = None) -> list[str]:
+    """Exclusion reasons for a current party row. Empty list = callable.
 
-
-ALERT_FLAGS = {DISPUTED, WANTS_HUMAN}  # fire an immediate alert to the owner
-
-
-@dataclass
-class DueCall:
-    name: str
-    phone: str
-    total_outst: float
-    bill_count: int
-    oldest_due_days: int | None
-    tone_tier: str
-    attempt_no: int
-
-
-def build_call_list(callable_clients, schedule_state: dict, today: date) -> list[DueCall]:
-    """callable_clients: parse.Client with .callable True (still owes, has mobile).
-    schedule_state: {name: {"status","next_date","attempt_no"}} from the store.
-    Returns clients due to be called today (respecting promises/retries/handoffs).
+    row: party + snapshot columns. attempts: this party's recent/in-flight attempts.
+    promises: this party's open, non-test promises.
     """
-    due = []
-    for c in callable_clients:
-        st = schedule_state.get(c.name)
-        if st is None:
-            attempt_no = 1
-        elif st["status"] in (HANDOFF, DONE):
-            continue  # staff owns it / resolved
-        elif st["next_date"] and st["next_date"] > today:
-            continue  # scheduled for later
-        else:
-            attempt_no = st["attempt_no"] + 1
-        due.append(DueCall(
-            name=c.name, phone=c.mobiles[0], total_outst=c.total_outst,
-            bill_count=c.bill_count, oldest_due_days=c.oldest_due_days,
-            tone_tier=c.tone_tier, attempt_no=attempt_no,
-        ))
-    return due
+    today = now.date()
+    reasons = [r for r in (row.get("exclusion_reasons") or []) if r not in _PHONE_REASONS]
+
+    # phones can change between imports (staff add a mobile), so re-derive from the party
+    if not row.get("phones"):
+        reasons.insert(0, "no_phone")
+    elif not row.get("primary_phone"):
+        reasons.insert(0, "landline_only")
+
+    reasons += [flag for flag in ("do_not_call", "manual_hold", "disputed") if row.get(flag)]
+    if row.get("snooze_until") and date.fromisoformat(row["snooze_until"]) > today:
+        reasons.append("snoozed")
+
+    if any(a["status"] in _IN_FLIGHT and a["id"] != ignore_attempt_id for a in attempts):
+        reasons.append("in_progress")
+
+    # test-mode calls never count against a real party
+    real = [a for a in attempts if not a["test_mode"] and a["status"] in _COUNTED and a.get("dialed_at")]
+    last = max(real, key=lambda a: a["dialed_at"], default=None)
+    if last:
+        dialed = datetime.fromisoformat(last["dialed_at"])
+        if last.get("outcome") == REACHED_NO_DATE and dialed > now - timedelta(days=config.NO_DATE_CALLBACK_DAYS):
+            reasons.append("callback_later")
+        elif dialed > now - timedelta(days=config.COOLDOWN_DAYS):
+            reasons.append("recent_attempt")
+
+    if any(date.fromisoformat(p["promised_date"]) + timedelta(days=config.PROMISE_BUFFER_DAYS) > today
+           for p in promises):
+        reasons.append("promise_pending")
+
+    window_start = now - timedelta(days=config.ATTEMPT_WINDOW_DAYS)
+    if sum(1 for a in real if datetime.fromisoformat(a["dialed_at"]) > window_start) >= config.ATTEMPT_CAP:
+        reasons.append("attempts_exhausted")
+    return reasons
+
+
+def within_calling_hours(now: datetime | None = None) -> bool:
+    now = now or datetime.now()
+    return config.CALL_START_HOUR <= now.hour < config.CALL_END_HOUR

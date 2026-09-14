@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Uploads · Aura collections{% endblock %}
+{% block content %}
+<section class="pagehead">
+  <div>
+    <h1>Uploads</h1>
+    <p class="sub">Every upload is kept as its own snapshot. Call history, promises and notes carry over.</p>
+  </div>
+</section>
+
+<form method="post" action="/imports" enctype="multipart/form-data" class="sheet upload">
+  <div>
+    <h2>Upload this week's export</h2>
+    <p class="hint">One salesperson's Softcon “Outstanding Payment Details” report, saved as CSV.</p>
+  </div>
+  <div class="inline-row">
+    <label for="file" class="sr-only">Export file</label>
+    <input type="file" id="file" name="file" accept=".csv,text/csv" required>
+    <button class="btn primary">Upload export</button>
+  </div>
+</form>
+
+<section class="block">
+  <div class="blockhead"><h2>Previous uploads</h2></div>
+  {% if imports %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Uploaded</th><th>Salesperson</th><th>Export date</th><th class="num">Parties</th><th class="num">Total outstanding</th><th>Warnings</th><th></th></tr></thead>
+      <tbody>
+        {% for i in imports %}
+        <tr>
+          <td><a href="/imports/{{ i.id }}">{{ i.uploaded_at|dt }}</a></td>
+          <td>{{ i.salesperson }}</td>
+          <td>{{ i.export_date|d }}</td>
+          <td class="num">{{ i.party_count }}</td>
+          <td class="num">{{ i.total_outstanding|inr }}</td>
+          <td>{% if i.warnings %}<span class="tag warn">{{ i.warnings|length }}</span>{% else %}<span class="muted">None</span>{% endif %}</td>
+          <td>{% if i.active %}<span class="tag">Current</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty-inline">Nothing uploaded yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

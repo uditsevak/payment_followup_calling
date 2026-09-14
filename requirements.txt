@@ -1,8 +1,11 @@
 # Install:  pip install -r requirements.txt
-# Everything else (csv, sqlite3, json, re, uuid, dataclasses) is Python stdlib.
+# Everything else (csv, sqlite3, json, re, uuid, threading, dataclasses) is Python stdlib.
 # Needs Python 3.10+ (uses `X | None` type syntax).
 
-fastapi==0.115.6          # service.py webhook receiver
-uvicorn==0.34.0           # runs service.py (python3 service.py)
-requests==2.32.2          # voice.py -> Sarvam outbound call API
-python-dotenv==0.21.0     # dial.py loads .env
+fastapi==0.115.6          # app.py: dashboard + webhook
+uvicorn==0.34.0           # runs app.py (python3 app.py)
+jinja2==3.1.6             # dashboard page templates
+python-multipart==0.0.32  # CSV upload + form posts
+itsdangerous==2.2.0       # signed login session cookie
+requests==2.32.2          # Sarvam outbound call API + webhook reachability check
+python-dotenv==0.21.0     # loads .env

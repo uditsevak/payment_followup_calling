@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% from "_macros.html" import age %}
+{% block title %}Review calls · Aura collections{% endblock %}
+{% block content %}
+{% set n = chosen|length %}
+<a class="backlink" href="/">← Call queue</a>
+<section class="pagehead">
+  <div>
+    <h1>Call {{ n }} {{ "party" if n == 1 else "parties" }}?</h1>
+    <p class="sub">Asking for {{ total|inr }} in total · about {{ cost|inr }} in call charges</p>
+  </div>
+</section>
+
+{% if test_number %}
+<div class="flash info">Test mode is on. Every call below rings {{ test_number|phone }}; no customer is called.</div>
+{% endif %}
+{% if outside_hours %}
+<div class="flash error">It's outside calling hours ({{ config.CALL_START_HOUR }}:00 to {{ config.CALL_END_HOUR }}:00), so every call would be skipped.</div>
+{% endif %}
+{% for problem in problems %}<div class="flash error">{{ problem }}</div>{% endfor %}
+
+{% if chosen %}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th class="num">Order</th><th>Party</th><th class="num">Asking for</th><th class="num">Overdue bills</th><th>Oldest overdue</th><th>Tone</th><th>Rings</th></tr>
+    </thead>
+    <tbody>
+      {% for r in chosen %}
+      <tr{% if not r.callable %} class="blocked"{% endif %}>
+        <td class="num muted">{{ loop.index }}</td>
+        <td>
+          <a class="party" href="/parties/{{ r.party_id }}">{{ r.display_name }}</a>
+          {% if not r.callable %}<div class="err small">{{ r.reasons|reasons }}</div>{% endif %}
+        </td>
+        <td class="num">{{ r.collectable_amount|inr }}</td>
+        <td class="num">{{ r.overdue_bill_count }}</td>
+        <td>{{ age(r.bucket, r.oldest_days) }}</td>
+        <td>{{ r.tone|capitalize }}</td>
+        <td class="mono">
+          {% if test_number %}{{ test_number|phone }} <span class="muted small">instead of {{ r.primary_phone|phone }}</span>{% else %}{{ r.primary_phone|phone }}{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<form method="post" action="/batches" class="confirmbar">
+  {% for r in chosen %}<input type="hidden" name="party_ids" value="{{ r.party_id }}">{% endfor %}
+  <a class="btn" href="/">Back to queue</a>
+  <button class="btn primary" {% if problems or outside_hours %}disabled{% endif %}>Call {{ n }} {{ "party" if n == 1 else "parties" }}</button>
+</form>
+<p class="hint">Calls go out in this order, {{ config.MAX_CONCURRENT_CALLS }} at a time. Each party is checked again just before its call.</p>
+{% endblock %}

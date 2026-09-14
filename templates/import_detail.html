@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Upload · Aura collections{% endblock %}
+{% block content %}
+<a class="backlink" href="/imports">← Uploads</a>
+<section class="pagehead">
+  <div>
+    <h1>{{ imp.salesperson }}</h1>
+    <p class="sub">Export of {{ imp.export_date|d }} · uploaded {{ imp.uploaded_at|dt }} · {{ imp.filename }}{% if imp.active %} · <span class="tag">Current</span>{% endif %}</p>
+  </div>
+  <a class="btn primary" href="/">Go to call queue</a>
+</section>
+
+{% if imp.warnings %}
+<section class="flash error">
+  <strong>{{ imp.warnings|length }} {{ "line" if imp.warnings|length == 1 else "lines" }} in this file didn't add up.</strong>
+  Check them against Softcon before calling anyone.
+  <ul>{% for w in imp.warnings %}<li>{{ w }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
+<section class="totals" aria-label="Totals for this upload">
+  <div><div class="fig">{{ stats.overdue|inr }}</div><div class="fig-label">Overdue</div></div>
+  <div><div class="fig">{{ stats.collectable|inr }}</div><div class="fig-label">Collectable after returns</div></div>
+  <div><div class="fig">{{ stats.callable or 0 }}</div><div class="fig-label">Callable of {{ stats.parties }} parties, before staff flags</div></div>
+  <div><div class="fig">{{ stats.owes_customer or 0 }}</div><div class="fig-label">Parties we owe money to</div></div>
+</section>
+
+<section class="block two">
+  <div class="sheet">
+    <h2>How overdue</h2>
+    <table class="mini">
+      <tbody>
+        {% for b in ["current", "1_30", "31_90", "91_365", "365_plus"] %}
+        <tr>
+          <td>{% if b == "current" %}<span class="muted">Nothing overdue</span>{% else %}<span class="swatch b-{{ b }}"></span>{{ b|bucket }}{% endif %}</td>
+          <td class="num">{{ stats.buckets.get(b, 0) }} {{ "party" if stats.buckets.get(b, 0) == 1 else "parties" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="sheet">
+    <h2>Promises settled by this upload</h2>
+    {% if stats.promises %}
+    <p class="stamps">
+      <span class="stamp big">Kept {{ stats.promises.get("kept", 0) }}</span>
+      <span class="stamp big red">Broken {{ stats.promises.get("broken", 0) }}</span>
+    </p>
+    <p class="hint">Kept: nothing left to collect, or the party dropped out of the export. Broken: the date passed and money is still owed.</p>
+    {% else %}
+    <p class="muted">No open promises were settled by this upload.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="block">
+  <div class="blockhead"><h2>Since the previous upload</h2></div>
+  {% if not diff %}
+  <p class="empty-inline">This is the first upload for {{ imp.salesperson }}, so there's nothing to compare yet.</p>
+  {% else %}
+  <p class="collected"><span class="fig">{{ diff.total_collected|inr }}</span> less outstanding than last time</p>
+  {% for title, key, empty in [("Cleared their balance", "cleared", "Nobody cleared their balance."), ("Paid part", "reduced", "No balances went down."), ("Owe more", "increased", "No balances went up."), ("New in this export", "new", "No new parties.")] %}
+  <details class="group" {% if diff[key] %}open{% endif %}>
+    <summary><span>{{ title }}</span><span class="count">{{ diff[key]|length }}</span></summary>
+    {% if diff[key] %}
+    <div class="table-wrap flat">
+      <table>
+        <thead><tr><th>Party</th><th class="num">Before</th><th class="num">Now</th><th class="num">Change</th></tr></thead>
+        <tbody>
+          {% for x in diff[key] %}
+          <tr>
+            <td><a class="party" href="/parties/{{ x.party_id }}">{{ x.name }}</a></td>
+            <td class="num">{% if x.before is not none %}{{ x.before|inr }}{% else %}—{% endif %}</td>
+            <td class="num">{% if x.after is not none %}{{ x.after|inr }}{% else %}<span class="muted">Not in export</span>{% endif %}</td>
+            <td class="num">{% if x.before is not none %}{{ ((x.after or 0) - x.before)|inr }}{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="empty-inline">{{ empty }}</p>
+    {% endif %}
+  </details>
+  {% endfor %}
+  {% endif %}
+</section>
+{% endblock %}

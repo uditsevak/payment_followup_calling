@@ -1,0 +1,215 @@
+{% extends "base.html" %}
+{% from "_macros.html" import age, stamp %}
+{% set p = d.party %}
+{% set s = d.snapshot %}
+{% block title %}{{ p.display_name }} · Aura collections{% endblock %}
+{% block content %}
+<a class="backlink" href="/">← Call queue</a>
+<section class="pagehead">
+  <div>
+    <h1>{{ p.display_name }}</h1>
+    <p class="sub">{{ p.area or "No area" }} · {{ p.salesperson }}{% if p.primary_phone %} · calls go to <span class="mono">{{ p.primary_phone|phone }}</span>{% endif %}</p>
+  </div>
+  <div class="callpanel"{% if in_flight %} data-party-poll="/parties/{{ p.id }}/attempts.json"{% endif %}>
+    {% if in_flight %}
+      <span class="tag status-running"><span class="dot s-dialing"></span>Call in progress</span>
+    {% elif not d.reasons %}
+      <form method="post" action="/parties/{{ p.id }}/call">
+        <button class="btn primary">Call now{% if test_number %} (rings {{ test_number|phone }}){% endif %}</button>
+      </form>
+    {% else %}
+      <div class="notcallable">
+        <span class="label">Not calling because</span>
+        {% for r in d.reasons %}<span class="chip">{{ r|reason }}</span>{% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</section>
+
+{% if p.hold_reason %}<div class="flash info">{{ p.hold_reason }}</div>{% endif %}
+
+<div class="split">
+  <div class="main-col">
+    {% if s %}
+    <section class="sheet">
+      <h2>Account <span class="muted small">export of {{ s.export_date|d }}</span></h2>
+      <dl class="ledger">
+        <div class="strong"><dt>Collectable</dt><dd>{{ s.collectable_amount|inr }}</dd></div>
+        <div><dt>Overdue</dt><dd>{{ s.overdue_amount|inr }} <span class="muted small">{{ s.overdue_bill_count }} of {{ s.open_bill_count }} bills</span></dd></div>
+        <div><dt>Not yet due</dt><dd>{{ s.not_yet_due_amount|inr }}</dd></div>
+        <div><dt>Returns and advances</dt><dd>{{ s.credit_note_value|inr }}</dd></div>
+        <div><dt>Net balance</dt><dd>{{ s.net_outstanding|inr }}</dd></div>
+        <div><dt>Oldest overdue</dt><dd>{% if s.oldest_days %}{{ age(s.bucket, s.oldest_days) }} <span class="muted small">bill {{ s.oldest_bill_ref }}</span>{% else %}—{% endif %}</dd></div>
+        <div><dt>Largest bill</dt><dd>{{ s.max_single_bill|inr }}</dd></div>
+        <div><dt>Priority</dt><dd>{{ s.priority_score|num }} <span class="muted small">{{ s.collectable_amount|inr }} × {{ s.age_weight }}</span></dd></div>
+      </dl>
+    </section>
+    {% else %}
+    <section class="sheet">
+      <h2>Not in the latest export</h2>
+      <p>This party wasn't in the most recent upload for {{ p.salesperson }}. That usually means they paid in full.</p>
+    </section>
+    {% endif %}
+
+    <section class="block">
+      <div class="blockhead"><h2>Calls <span class="count">{{ d.attempts|length }}</span></h2></div>
+      {% for a in d.attempts %}
+      <article class="call">
+        <header class="callhead">
+          <div>
+            <div class="callwhen">{{ (a.dialed_at or a.created_at)|dt }}{% if a.test_mode %} <span class="tag test">Test call</span>{% endif %}</div>
+            <div class="muted small">
+              {{ a.status|status }}{% if a.duration %} · {{ a.duration|round|int }}s{% endif %}{% if a.dialed_number %} · rang <span class="mono">{{ a.dialed_number|phone }}</span>{% endif %}
+            </div>
+          </div>
+          {% if a.status == "completed" %}{{ stamp(a.outcome, a.promise_date, big=True) }}{% endif %}
+        </header>
+        {% if a.summary %}<p class="summary">{{ a.summary }}</p>{% endif %}
+        {% if a.status == "skipped" %}<p class="muted">Skipped: {{ a.skip_reason|reasons }}</p>{% endif %}
+        {% if a.status == "failed" %}<p class="err">Couldn't start the call: {{ (a.error or "")[:300] }}</p>{% endif %}
+        {% if a.status == "no_result" %}<p class="muted">No result came back from Sarvam within {{ config.NO_RESULT_TIMEOUT_MINUTES }} minutes.</p>{% endif %}
+        {% if a.transcript %}
+        <details class="transcript-box">
+          <summary>Transcript</summary>
+          <div class="langs">
+            <input type="radio" id="hi-{{ a.id }}" name="lang-{{ a.id }}" checked>
+            <label for="hi-{{ a.id }}">हिन्दी</label>
+            <input type="radio" id="en-{{ a.id }}" name="lang-{{ a.id }}">
+            <label for="en-{{ a.id }}">English</label>
+            <div class="transcript">
+              {% for t in a.transcript %}
+              <p class="turn {{ 'agent' if t.role == 'agent' else 'user' }}">
+                <span class="who">{{ "Madhuri" if t.role == "agent" else "Customer" }}</span>
+                <span class="t-hi" lang="hi">{{ t.indic or t.en }}</span>
+                <span class="t-en">{{ t.en or t.indic }}</span>
+              </p>
+              {% endfor %}
+            </div>
+          </div>
+          {% if a.disposition %}<p class="muted small">Sarvam's result: {{ a.disposition }}</p>{% endif %}
+          <details class="raw"><summary>Raw call data</summary><pre>{{ a.raw_payload|pretty }}</pre></details>
+        </details>
+        {% endif %}
+      </article>
+      {% else %}
+      <p class="empty-inline">No calls yet.</p>
+      {% endfor %}
+    </section>
+
+    {% if d.promises %}
+    <section class="block">
+      <div class="blockhead"><h2>Promises</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Promised for</th><th class="num">Amount</th><th>Status</th><th>Made on</th></tr></thead>
+          <tbody>
+            {% for pr in d.promises %}
+            <tr>
+              <td>{{ pr.promised_date|d }}{% if pr.test_mode %} <span class="tag test">Test</span>{% endif %}</td>
+              <td class="num">{{ pr.amount|inr }}</td>
+              <td>{% if pr.status == "open" %}<span class="tag">Open</span>{% else %}<span class="stamp{% if pr.status == 'broken' %} red{% endif %}">{{ pr.status }}</span>{% endif %}</td>
+              <td class="muted">{{ pr.created_at|dt }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+
+    {% if d.documents %}
+    <section class="block">
+      <div class="blockhead">
+        <h2>Bills in this export <span class="count">{{ d.documents|length }}</span></h2>
+        <p class="hint">“Within term” bills are still inside their credit period and are never asked for.</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Type</th><th>Bill</th><th>Date</th><th class="num">Amount</th><th>Overdue</th><th class="num">Age</th></tr></thead>
+          <tbody>
+            {% for doc in d.documents %}
+            <tr>
+              <td>{{ {"Sa": "Sale", "Op": "Opening balance", "Cn": "Return"}.get(doc.tp, doc.tp) }}</td>
+              <td class="mono">{{ doc.bill_no }}{% if doc.fy %} <span class="muted small">FY {{ doc.fy }}</span>{% endif %}</td>
+              <td>{{ doc.bill_date|d }}</td>
+              <td class="num">{{ doc.outst|inr }}</td>
+              <td>{% if doc.days_due %}{{ age(bucket_of(doc.days_due), doc.days_due) }}{% else %}<span class="muted">Within term</span>{% endif %}</td>
+              <td class="num muted">{% if doc.age_days is not none %}{{ doc.age_days }}d{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {% endif %}
+  </div>
+
+  <aside class="side-col">
+    <section class="sheet">
+      <h2>Calling controls</h2>
+      <form method="post" action="/parties/{{ p.id }}/flags" class="stack">
+        <label class="check"><input type="checkbox" name="do_not_call" {% if p.do_not_call %}checked{% endif %}> Do not call</label>
+        <label class="check"><input type="checkbox" name="manual_hold" {% if p.manual_hold %}checked{% endif %}> On hold</label>
+        <label class="check"><input type="checkbox" name="disputed" {% if p.disputed %}checked{% endif %}> Disputed</label>
+        <button class="btn">Save flags</button>
+      </form>
+      <form method="post" action="/parties/{{ p.id }}/snooze" class="inline-row">
+        <label for="snooze">Snooze</label>
+        <select id="snooze" name="days">
+          <option value="0">Not snoozed</option>
+          {% for n in [3, 7, 14, 30] %}<option value="{{ n }}">{{ n }} days</option>{% endfor %}
+        </select>
+        <button class="btn">Save</button>
+      </form>
+      {% if p.snooze_until %}<p class="muted small">Snoozed until {{ p.snooze_until|d }}</p>{% endif %}
+    </section>
+
+    <section class="sheet">
+      <h2>Phone numbers</h2>
+      <ul class="phones">
+        {% for ph in p.phones %}
+        <li>
+          <span class="mono">{{ ph.number|phone }}</span>
+          <span class="muted small">{{ "mobile" if ph.kind == "mobile" else "landline, not dialled" }}{% if ph.source == "staff" %} · added by staff{% endif %}</span>
+          {% if ph.number == p.primary_phone %}
+            <span class="tag">Calls go here</span>
+          {% elif ph.kind == "mobile" %}
+            <form method="post" action="/parties/{{ p.id }}/primary" class="inline"><input type="hidden" name="number" value="{{ ph.number }}"><button class="linkish">Call this number instead</button></form>
+          {% endif %}
+        </li>
+        {% else %}
+        <li class="muted">No number on file.</li>
+        {% endfor %}
+      </ul>
+      <form method="post" action="/parties/{{ p.id }}/phones" class="inline-row">
+        <label for="newphone" class="sr-only">Add a number</label>
+        <input id="newphone" name="number" inputmode="tel" placeholder="Add a mobile number" required>
+        <button class="btn">Add</button>
+      </form>
+    </section>
+
+    <section class="sheet">
+      <h2>Notes</h2>
+      <form method="post" action="/parties/{{ p.id }}/notes" class="stack">
+        <label for="notes" class="sr-only">Notes</label>
+        <textarea id="notes" name="notes" rows="5" placeholder="Anything the team should know before calling">{{ p.notes }}</textarea>
+        <button class="btn">Save notes</button>
+      </form>
+    </section>
+
+    {% if d.history|length > 1 %}
+    <section class="sheet">
+      <h2>Across exports</h2>
+      <table class="mini">
+        <thead><tr><th>Export</th><th class="num">Net</th><th class="num">Collectable</th></tr></thead>
+        <tbody>
+          {% for h in d.history %}
+          <tr><td>{{ h.export_date|d }}</td><td class="num">{{ h.net_outstanding|inr }}</td><td class="num">{{ h.collectable_amount|inr }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
+  </aside>
+</div>
+{% endblock %}

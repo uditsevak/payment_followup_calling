@@ -1,0 +1,7 @@
+{% macro stamp(outcome, promise_date=None, big=False) -%}
+<span class="stamp{% if outcome in RED_OUTCOMES %} red{% endif %}{% if big %} big{% endif %}">{{ STAMP_LABELS.get(outcome, (outcome or "")|replace("_", " ")) }}{% if outcome == "promised" and promise_date %} · {{ promise_date|dshort }}{% endif %}</span>
+{%- endmacro %}
+
+{% macro age(bucket, days) -%}
+<span class="age b-{{ bucket }}">{% if days %}{{ days }} days{% else %}Not yet due{% endif %}</span>
+{%- endmacro %}

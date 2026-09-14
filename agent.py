@@ -9,6 +9,7 @@ ever change provider.
 Data reality this is built around (from the real Softcon export):
   - clients owe across MANY bills (avg ~6, up to 54) -> we say total + count, never line items
   - there is no reliable single due date -> we use DAYS OVERDUE of the oldest bill
+  - only OVERDUE money is asked for: collectable = min(overdue, net) (PARSER_NOTES.md §4)
   - Sarvam is weak on calendar dates -> we ask "kitne din mein?" and capture a day count
 """
 from __future__ import annotations
@@ -19,12 +20,14 @@ from parse import inr
 COMPANY = "Aura Clothing"
 AGENT_NAME = "Madhuri"
 
-# Tone scales with how overdue the client's oldest bill is (schedule.py tiers).
+# Tone comes from the snapshot bucket (days overdue of the oldest bill; config.BUCKETS).
 TONE = {
-    "gentle": "Warm and polite. This is a routine reminder, recently due. Assume good intent.",
-    "firm": "Clear and direct. This is meaningfully overdue. Professional but insistent.",
-    "firmer": "Serious and businesslike. This is very long overdue and needs resolution now. "
-              "Still respectful at all times.",
+    "reminder": "Warm and polite. The payment is recently past due; this is a friendly reminder. "
+                "Assume good intent.",
+    "firm": "Clear and direct. The payment is meaningfully overdue. Professional but insistent.",
+    "escalated": "Serious and businesslike. The payment is long overdue and needs a firm commitment.",
+    "final": "Very serious and businesslike. This is over a year overdue and must be resolved now. "
+             "Still respectful at all times.",
 }
 
 # Variables injected per call. These names must match the {{placeholders}} in Sarvam.
@@ -55,9 +58,10 @@ The customer's identity is not yet confirmed at call start.
 
 Facts
 The customer's name is {{customer_name}}.
-The total outstanding amount is {{outstanding_amount}} rupees.
-This is spread across {{bill_count}} separate pending bills.
-The oldest unpaid bill is {{oldest_days}} days overdue.
+The overdue amount to collect is {{outstanding_amount}} rupees.
+This is spread across {{bill_count}} overdue bills.
+The oldest of them is {{oldest_days}} days past its due date.
+Only this overdue amount is ever asked for. Bills still within their credit period are never mentioned.
 Individual bill numbers are NEVER read out. Only the TOTAL and the COUNT are stated.
 The agent works on behalf of """ + COMPANY + """ and cannot process payments directly on the \
 call; it can only confirm when the customer will pay.
@@ -87,8 +91,8 @@ The caller is always assumed to be NOT {{customer_name}} unless there is explici
 
 Phase 2: Disclosure and payment ask
 The call purpose is disclosed: a call on behalf of """ + COMPANY + """ regarding pending payment.
-It is stated that {{bill_count}} bills are pending, totalling {{outstanding_amount}} rupees, \
-and that the oldest is {{oldest_days}} days overdue.
+It is stated that {{bill_count}} bills are overdue, totalling {{outstanding_amount}} rupees, \
+and that the oldest is {{oldest_days}} days past its due date.
 The user is asked whether the amount can be paid soon.
 If the user agrees to pay soon: Phase 3 is started.
 If the user hesitates or raises a concern: the nudge sequence below is used.
@@ -173,20 +177,20 @@ most recent disposition established before disconnection.
 @dataclass
 class CallContext:
     client_name: str
-    amount: int
-    bill_count: int
+    amount: int             # collectable amount
+    bill_count: int         # overdue bills
     oldest_days: int | None
     tone: str
 
 
-def context_from_due(due) -> CallContext:
-    """Build the agent's variables from a schedule.DueCall."""
+def context_from_snapshot(display_name: str, snap: dict) -> CallContext:
+    """Build the agent's variables from a party snapshot row (db.current_rows)."""
     return CallContext(
-        client_name=due.name.title(),
-        amount=int(round(due.total_outst)),
-        bill_count=due.bill_count,
-        oldest_days=due.oldest_due_days,
-        tone=due.tone_tier,
+        client_name=display_name.title(),
+        amount=int(round(snap["collectable_amount"] or 0)),
+        bill_count=snap["overdue_bill_count"] or 0,
+        oldest_days=snap["oldest_days"],
+        tone=snap["tone"],
     )
 
 
@@ -196,9 +200,9 @@ def build_variables(ctx: CallContext) -> dict:
         "customer_name": ctx.client_name,
         "outstanding_amount": inr(ctx.amount),
         "bill_count": str(ctx.bill_count),
-        # ~1/3 of clients have no days-overdue in the export; keep it speakable
+        # callable parties always have an overdue bill; the fallback just keeps it speakable
         "oldest_days": str(ctx.oldest_days) if ctx.oldest_days is not None else "many",
-        "tone_instruction": TONE[ctx.tone],
+        "tone_instruction": TONE.get(ctx.tone, TONE["reminder"]),
     }
 
 
