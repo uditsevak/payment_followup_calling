@@ -16,6 +16,7 @@ import sys
 import uuid
 from datetime import date
 
+import requests
 from dotenv import load_dotenv
 
 import agent
@@ -24,6 +25,29 @@ import voice
 from store import Store
 
 load_dotenv()
+
+
+def webhook_problem(url: str) -> str | None:
+    """Why the transcript would NOT come back, or None if the webhook is reachable.
+
+    The call still connects when the webhook is wrong; only the result is lost.
+    So check before spending a call.
+    """
+    if not url:
+        return "SARVAM_WEBHOOK_URL is empty"
+    if "xxxx" in url:
+        return "SARVAM_WEBHOOK_URL is still the placeholder from .env.example"
+    if not url.endswith("/webhook/sarvam"):
+        return "SARVAM_WEBHOOK_URL must end with /webhook/sarvam"
+    health = url[: -len("/webhook/sarvam")] + "/health"
+    try:
+        r = requests.get(health, timeout=8, headers={"ngrok-skip-browser-warning": "true"})
+        if not (r.ok and "application/json" in r.headers.get("content-type", "")
+                and r.json().get("ok")):
+            return f"{health} is not our service (HTTP {r.status_code}) - is uvicorn running behind this ngrok URL?"
+    except requests.RequestException as e:
+        return f"cannot reach {health} ({e.__class__.__name__}) - is ngrok running, and is this its current URL?"
+    return None
 
 
 def main() -> int:
@@ -75,11 +99,14 @@ def main() -> int:
     print("\n--- payload ---")
     print(json.dumps(provider.payload(req), indent=2, ensure_ascii=False))
 
+    problem = webhook_problem(req.webhook_url)
+    print(f"\nwebhook check       : {'OK  ' + req.webhook_url if problem is None else '!! ' + problem}")
+
     if not args.live:
         print("\nDRY RUN — nothing dialled. Re-run with --live to place the call.")
         return 0
-    if not req.webhook_url:
-        print("\n!! SARVAM_WEBHOOK_URL is empty — you'd get no transcript back. Aborting.")
+    if problem:
+        print("Aborting: the call would connect, but the transcript would never reach you.")
         return 1
 
     attempt_id = provider.start_call(req)

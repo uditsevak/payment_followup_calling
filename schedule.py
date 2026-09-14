@@ -89,12 +89,3 @@ def build_call_list(callable_clients, schedule_state: dict, today: date) -> list
             tone_tier=c.tone_tier, attempt_no=attempt_no,
         ))
     return due
-
-
-if __name__ == "__main__":
-    from datetime import date as _d
-    # tiny demo of the rule table
-    t = _d(2026, 9, 5)
-    for oc, pd in [(PROMISED, _d(2026, 9, 20)), (REACHED_NO_DATE, None),
-                   (NO_ANSWER, None), (DISPUTED, None), (CLAIMS_PAID, None)]:
-        print(oc, "->", next_action(oc, t, pd))

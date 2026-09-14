@@ -5,7 +5,6 @@ and the transcript arrives later on our webhook. So the flow is deliberately
 split — `start_call` dials, and `service.py` feeds the result back in.
 
 Swap providers by adding one class here; nothing else in the codebase changes.
-MockProvider lets the whole pipeline run and be tested with no account/credits.
 """
 from __future__ import annotations
 import os
@@ -153,43 +152,3 @@ class SarvamProvider:
             # surface it instead of a bare status code.
             raise RuntimeError(f"Sarvam {r.status_code} from {self._url()}\n{r.text[:1500]}")
         return r.json()["attempt_id"]
-
-
-# --------------------------------------------------------------------------- mock
-# Canned Hindi transcripts covering every branch the agent must handle, so the
-# rest of the system can be built and tested before any real call is made.
-_SCENARIOS = {
-    "promised": (True, "Haan {name} se baat kar rahe hain. Theek hai, main 20 tareekh tak "
-                       "payment kar dunga. — Confirm kiya 20th."),
-    # the agent asks "kitne din mein?", so this is the realistic happy path
-    "promised_days": (True, "Haan boliye. Achha theek hai, paanch din mein payment "
-                            "kar dunga. — Haan paanch din, pakka."),
-    "no_date":  (True, "Haan boliye. Abhi thoda tight hai, karta hoon jaldi, koi fixed date "
-                       "nahi de sakta abhi."),
-    "paid":     (True, "Arre woh toh maine pichle hafte hi payment kar diya tha."),
-    "dispute":  (True, "Nahi nahi, itna amount nahi banta, aapka hisaab galat hai."),
-    "human":    (True, "Aap owner se baat karo, main kuch nahi bata sakta iske baare mein."),
-    "wrong":    (True, "Yeh galat number hai, yahan aisa koi shop nahi hai."),
-    "no_answer": (False, ""),
-}
-
-
-class MockProvider:
-    """Fake provider. start_call() records the request; simulate_result() plays the webhook."""
-
-    def __init__(self, scenario: str = "promised_days"):
-        self.scenario = scenario
-        self.sent: list[CallRequest] = []
-        self._n = 0
-
-    def start_call(self, req: CallRequest) -> str:
-        self.sent.append(req)
-        self._n += 1
-        return f"mock-{self.scenario}-{self._n}"
-
-    def simulate_result(self, attempt_id: str) -> CallResult:
-        """Stand-in for the webhook Sarvam would POST back."""
-        answered, text = _SCENARIOS[self.scenario]
-        name = self.sent[-1].variables["customer_name"] if self.sent else "Client"
-        return CallResult(answered=answered, transcript=text.format(name=name),
-                          attempt_id=attempt_id, raw={"scenario": self.scenario})

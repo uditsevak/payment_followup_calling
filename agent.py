@@ -1,6 +1,6 @@
 """The calling agent: the canonical prompt + the per-call variable contract.
 
-Sarvam holds the live agent (id in SARVAM_AGENT_ID); we inject variables per call.
+Sarvam holds the live agent (id in SARVAM_APP_ID); we inject variables per call.
 This file stays the SOURCE OF TRUTH for the prompt text — edit here, then paste
 into Sarvam's dashboard (`python3 agent.py` prints the paste-ready version).
 Keeping it in code means the prompt is reviewable, diffable, and portable if we
@@ -12,14 +12,12 @@ Data reality this is built around (from the real Softcon export):
   - Sarvam is weak on calendar dates -> we ask "kitne din mein?" and capture a day count
 """
 from __future__ import annotations
-import os
 from dataclasses import dataclass
 
 from parse import inr
 
 COMPANY = "Aura Clothing"
 AGENT_NAME = "Madhuri"
-SARVAM_AGENT_ID = os.getenv("SARVAM_AGENT_ID", "")  # set in .env
 
 # Tone scales with how overdue the client's oldest bill is (schedule.py tiers).
 TONE = {
@@ -34,11 +32,6 @@ VARIABLES = ("customer_name", "outstanding_amount", "bill_count", "oldest_days",
 
 GREETING = ("Hello, am I speaking to {{customer_name}}? "
             "This is " + AGENT_NAME + " calling on behalf of " + COMPANY + ".")
-
-VOICEMAIL = ("Namaste, yeh " + COMPANY + " ki taraf se payment reminder hai "
-             "{{customer_name}} ke liye. Aapke {{bill_count}} bills pending hain, "
-             "total {{outstanding_amount}} rupees. Kripya jald payment karein "
-             "ya humein call back karein. Dhanyavaad.")
 
 PROMPT = """Persona
 Role: """ + AGENT_NAME + """, a payment follow-up agent working on behalf of """ + COMPANY + """, \
@@ -146,13 +139,7 @@ The unidentified caller is addressed as Sir, Ma'am, or "you", never by their sta
 
 Phase 5: Closing
 The call is closed with a short summary of what was agreed (payment in N days, dispute logged, \
-callback, or no resolution), and thanks are offered.
-Then record_outcome is ALWAYS called before ending, with:
-  outcome: one of promised, reached_no_date, claims_paid, disputed, wants_human, wrong_number, refused
-  promise_in_days: the number of days the customer committed to, if any (omit if none)
-  notes: one short line for the """ + COMPANY + """ team
-record_outcome is called exactly once per call, even if the call went badly or the customer \
-refused. Only after that is end_interaction called.
+callback, or no resolution), thanks are offered, then call end_interaction.
 
 Guardrails
 If the user becomes hostile or uses profanity, thanks are offered politely, then end_interaction.
@@ -229,28 +216,7 @@ def render(ctx: CallContext) -> dict:
         "variables": v,                       # <- what we actually send to Sarvam
         "system_prompt": fill(PROMPT, v),     # <- preview; Sarvam holds the live copy
         "first_message": fill(GREETING, v),
-        "voicemail": fill(VOICEMAIL, v),
     }
-
-
-# Create this as a tool in Sarvam so the agent emits a structured result at call end.
-# We ALSO extract from the transcript (extract.py), so this is a safety net, not a dependency.
-OUTCOME_TOOL = {
-    "name": "record_outcome",
-    "description": "Record the result of the payment reminder call before ending.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "outcome": {"type": "string",
-                        "enum": ["promised", "reached_no_date", "claims_paid", "disputed",
-                                 "wants_human", "wrong_number", "refused"]},
-            "promise_in_days": {"type": "integer",
-                                "description": "Days until payment, if the customer gave one"},
-            "notes": {"type": "string", "description": "Short note for the Aura Clothing team"},
-        },
-        "required": ["outcome"],
-    },
-}
 
 
 if __name__ == "__main__":

@@ -1,10 +1,8 @@
 """Transcript -> structured outcome. Provider-independent by design.
 
-A heuristic pass handles the clear cases and keeps the pipeline runnable/testable
-with zero external calls. Production should route ambiguous/real transcripts
-through an LLM (Claude or Sarvam-M) for robust Hindi understanding — that's a
-drop-in `llm_extract` behind the same signature.
-ponytail: heuristic is a placeholder for messy real speech; upgrade path is one LLM call.
+The agent's own disposition (from Sarvam's webhook) is used first; this keyword
+pass over the transcript is the fallback when the disposition is missing or unknown.
+ponytail: keyword heuristic for messy real speech; upgrade path is one LLM call.
 """
 from __future__ import annotations
 import re
@@ -152,9 +150,3 @@ def _day_of_month(day: int, today: date) -> date | None:
         if mo > 12:
             mo, y = 1, y + 1
     return None
-
-
-# ---- production seam (not called by tests / not wired until we pick an LLM) ----
-def llm_extract(transcript: str, answered: bool, today: date) -> Outcome:  # pragma: no cover
-    """Robust extraction via an LLM. Prompt it to return the same fields as `extract`."""
-    raise NotImplementedError("Wire an LLM (Claude/Sarvam-M) with the Outcome schema.")
