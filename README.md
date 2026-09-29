@@ -16,12 +16,11 @@ comes back to that party's page.
 | `config.py` | Every threshold, each overridable from `.env` |
 | `db.py` | SQLite (`aura.db`): uploads as snapshots, parties, calls, promises, calling rounds |
 | `schedule.py` | Call outcomes, and whether a party can be called right now |
-| `agent.py` | The agent prompt (source of truth) and the per-call variables |
 | `history.py` | Briefing on earlier calls that the agent gets before each call |
 | `spoken.py` | Figures as spoken English words (Indian numbering), overdue time as months/years |
 | `voice.py` | Sarvam outbound-call API and webhook parsing |
 | `extract.py` | Turns Sarvam's disposition or the transcript into an outcome and promise date |
-| `orchestrate.py` | Starts one call; records its result when the webhook arrives |
+| `orchestrate.py` | Builds the variables sent to Sarvam, starts one call, records its result |
 | `worker.py` | Runs a calling round in the background |
 | `dial.py` | Debugging: place one party's call to your own number |
 | `check_parser.py` | Regression check of the parser against the reference export |
@@ -91,7 +90,8 @@ Remove `TEST_DIAL_NUMBER` and restart only when you mean to call real customers.
   gave no date in the last 7 days; a promised date not reached yet; 3 attempts in 14 days;
   outside 9am–9pm.
 - After a call: a promise is recorded against its date. A dispute sets **Disputed**. Wanting a
-  person, a wrong number, a refusal or "already paid" sets **On hold**. Staff clear these on the
+  person, a wrong number, a refusal or "already paid" sets **On hold**. Someone who says they already paid is asked to send their ledger
+  to their salesperson (from the export's "Agent Name" line); the hold note tells staff to check it. Staff clear these on the
   party page.
 - Each upload is a snapshot. Parties, calls, promises, flags, notes and numbers staff added carry
   over; balances and everything computed from them are recalculated. On upload, open promises are
@@ -111,10 +111,11 @@ python3 check_parser.py
 
 ## Sarvam agent configuration
 
-- **After changing the prompt** in `agent.py`: run `python3 agent.py`, paste the greeting and
-  instructions into the agent, publish, and set `SARVAM_APP_VERSION` to the new version.
-- Variables on the agent, exactly these six: `customer_name`, `outstanding_amount`, `bill_count`,
-  `oldest_days`, `tone_instruction`, `call_history`. A variable missing on the agent makes every call fail with
+- The prompt and the greeting live only in Sarvam. Edit them there, publish, and set
+  `SARVAM_APP_VERSION` to the new version. Our code only sends the variables below
+  (`orchestrate.call_variables`).
+- Variables on the agent, exactly these seven: `customer_name`, `outstanding_amount`, `bill_count`,
+  `oldest_days`, `tone_instruction`, `call_history`, `salesperson_name`. A variable missing on the agent makes every call fail with
   "not found in agent variables".
 - Output variables read from the webhook: `call_disposition`, `promise_to_pay_date`, `call_summary`.
 - No tools. Don't add `call_ref` as a variable; calls are matched through webhook metadata.

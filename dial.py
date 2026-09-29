@@ -17,7 +17,6 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 
-import agent
 import db
 import orchestrate
 import parse
@@ -60,15 +59,14 @@ def main() -> int:
         print("--to is required: dial.py only ever calls a number you choose.")
         return 1
 
-    rendered = agent.render(orchestrate.call_context(conn, row, test_mode=True, now=now))
+    variables = orchestrate.call_variables(conn, row, test_mode=True, now=now)
     print(f"party      : {row['display_name']}  (collectable Rs {parse.inr(row['collectable_amount'] or 0)},"
           f" {row['overdue_bill_count']} overdue bills, oldest {row['oldest_days']} days, tone {row['tone']})")
     if row["reasons"]:
         print(f"note       : the dashboard would not call this party: "
               f"{', '.join(schedule.label(x) for x in row['reasons'])}")
     print(f"dialling   : {orchestrate.e164(args.to)}  (test mode)")
-    print(f"greeting   : {rendered['first_message']}")
-    print(f"history    : {rendered['variables']['call_history']}")
+    print(f"history    : {variables['call_history']}")
 
     webhook_url = os.getenv("SARVAM_WEBHOOK_URL", "")
     problem = orchestrate.webhook_problem(webhook_url)
@@ -79,8 +77,8 @@ def main() -> int:
     except RuntimeError as e:
         print(f"\n!! {e}\n   Fill .env (see .env.example) before a live call.")
         return 1
-    preview = voice.CallRequest(to_number=orchestrate.e164(args.to), variables=rendered["variables"],
-                                first_message=rendered["first_message"], webhook_url=webhook_url,
+    preview = voice.CallRequest(to_number=orchestrate.e164(args.to), variables=variables,
+                                webhook_url=webhook_url,
                                 metadata={"call_ref": "(generated when dialling)", "test": True})
     print("\n--- payload ---")
     print(json.dumps(provider.payload(preview), indent=2, ensure_ascii=False))

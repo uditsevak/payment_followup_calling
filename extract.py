@@ -115,7 +115,7 @@ def _span_days(t: str) -> int | None:
 def _promise_date(t: str, today: date) -> date | None:
     """Best-effort relative/absolute date from Hindi speech. LLM does this better.
 
-    We ask clients for a NUMBER OF DAYS (see agent.py) because Sarvam's speech
+    We ask clients for a NUMBER OF DAYS (the Sarvam prompt asks for days) because Sarvam's speech
     recognition is weak on calendar dates — so relative spans are the main path
     and "N tareekh" is only the fallback for when they volunteer one anyway.
     """

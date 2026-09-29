@@ -4,27 +4,56 @@ Plain functions over a db connection. worker.py (batches), dial.py and app.py ca
 """
 from __future__ import annotations
 import os
+import re
 import uuid
 from datetime import date, datetime
 
 import requests
 
-import agent
 import config
 import db
 import extract
 import history
 import schedule as s
+import spoken
 import voice
 
 
-def call_context(conn, row: dict, test_mode: bool, now: datetime | None = None) -> agent.CallContext:
-    """Everything the agent is told about this party, including what happened on earlier calls."""
+# The prompt and greeting live in Sarvam; our only job is the per-call variables below.
+# {{tone_instruction}} text for each age bucket's tone (config.BUCKETS).
+TONES = {
+    "reminder": "Warm and polite. The payment is recently past due; this is a friendly reminder. "
+                "Assume good intent.",
+    "firm": "Clear and direct. The payment is meaningfully overdue. Professional but insistent.",
+    "escalated": "Serious and businesslike. The payment is long overdue and needs a firm commitment.",
+    "final": "Very serious and businesslike. This is over a year overdue and must be resolved now. "
+             "Still respectful at all times.",
+}
+
+
+def salesperson_name(raw: str | None) -> str:
+    """ "MR.PRADEEP RAUT" -> "Pradeep Raut": who the customer sends their ledger to."""
+    name = re.sub(r"^(MR|MRS|MS|SHRI|SMT)\b\.?\s*", "", (raw or "").strip(), flags=re.I)
+    return name.title() if name and name.upper() != "UNKNOWN" else "the Aura Clothing office"
+
+
+def call_variables(conn, row: dict, test_mode: bool, now: datetime | None = None) -> dict:
+    """The variables Sarvam's agent gets for this call. Names must match the agent's variables.
+
+    Figures are English words, never digits (spoken.py); call_history is a briefing on
+    earlier calls (history.py). Test calls only see test history.
+    """
     now = now or datetime.now()
     attempts, promises = db.call_history(conn, row["party_id"], test_mode, now, config.HISTORY_WINDOW_DAYS)
-    ctx = agent.context_from_snapshot(row["display_name"], row)
-    ctx.history = history.build(attempts, promises, now.date())
-    return ctx
+    return {
+        "customer_name": row["display_name"].title(),
+        "outstanding_amount": spoken.rupees(row["collectable_amount"] or 0),
+        "bill_count": spoken.number(row["overdue_bill_count"] or 0),
+        "oldest_days": spoken.duration(row["oldest_days"]),
+        "tone_instruction": TONES.get(row["tone"], TONES["reminder"]),
+        "call_history": history.build(attempts, promises, now.date()),
+        "salesperson_name": salesperson_name(row["salesperson"]),
+    }
 
 
 def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
@@ -42,19 +71,18 @@ def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
     if not number:
         raise ValueError("party has no dialable phone")
 
-    rendered = agent.render(call_context(conn, row, test_mode=bool(test_number)))
+    variables = call_variables(conn, row, test_mode=bool(test_number))
     call_ref = uuid.uuid4().hex[:12]
     req = voice.CallRequest(
         to_number=e164(number),
-        variables=rendered["variables"],
-        first_message=rendered["first_message"],
+        variables=variables,
         webhook_url=os.getenv("SARVAM_WEBHOOK_URL", "") if webhook_url is None else webhook_url,
         # Sarvam echoes metadata back untouched; call_ref lets the webhook find this attempt
         metadata={"call_ref": call_ref, "attempt": attempt["id"], "party_id": row["party_id"],
                   "test": bool(test_number)},
     )
     db.mark_attempt(conn, attempt["id"], status="dialing", call_ref=call_ref, dialed_number=req.to_number,
-                    test_mode=int(bool(test_number)), variables=rendered["variables"],
+                    test_mode=int(bool(test_number)), variables=variables,
                     dialed_at=datetime.now().isoformat(timespec="seconds"))
     try:
         attempt_id = provider.start_call(req)
@@ -101,6 +129,9 @@ def record_webhook(conn, payload: dict, now: datetime | None = None) -> dict | N
                           snap["collectable_amount"] if snap else 0.0, test)
     if not test:  # a test call to our own phone must never hold or flag the real party
         note = f"{s.label(oc.outcome)} on call of {now:%d %b %Y}"
+        if oc.outcome == s.CLAIMS_PAID:
+            note = (f"Says already paid (call of {now:%d %b %Y}). Asked to send their ledger to "
+                    f"{salesperson_name(party['salesperson'])}. Check it against Softcon, then clear the hold.")
         if oc.outcome == s.DISPUTED:
             db.update_party(conn, att["party_id"], disputed=1, hold_reason=note)
         elif oc.outcome in s.HOLD_OUTCOMES:

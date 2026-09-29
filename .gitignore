@@ -22,3 +22,8 @@ __pycache__/
 
 # machine-local editor/tool state
 .claude/settings.local.json
+
+# SQLite working files next to aura.db (can hold database pages)
+*.db-wal
+*.db-shm
+*.db-journal

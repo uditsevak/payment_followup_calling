@@ -17,7 +17,7 @@ FIRST_CALL = "This is the first call to this customer about these payments."
 # what the customer said, for outcomes other than a promise (which gets its own sentence)
 _SAID = {
     "reached_no_date": "they did not give a payment date",
-    "claims_paid": "they said they had already paid",
+    "claims_paid": "they said they had already paid and were asked to send their ledger",
     "disputed": "they raised a question about the amount",
     "wants_human": "they asked to speak to someone from Aura Clothing",
     "wrong_number": "the person who answered said it was a wrong number",
@@ -107,5 +107,7 @@ if __name__ == "__main__":
 
     dispute = build([{"dialed_at": "2026-09-01T10:00:00", "outcome": "disputed"}], [], T)
     assert "they raised a question about the amount" in dispute
+    paid = build([{"dialed_at": "2026-09-20T10:00:00", "outcome": "claims_paid"}], [], T)
+    assert "already paid and were asked to send their ledger" in paid
     assert not any(ch.isdigit() for ch in text + dispute)      # figures only as words
     print("OK  call-history briefing")

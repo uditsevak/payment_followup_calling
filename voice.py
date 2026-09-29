@@ -17,8 +17,7 @@ import requests
 @dataclass
 class CallRequest:
     to_number: str                  # the client we're calling
-    variables: dict                 # agent.build_variables() -> Sarvam agent_variables
-    first_message: str = ""         # overrides the agent's greeting for this call
+    variables: dict                 # orchestrate.call_variables() -> Sarvam agent_variables
     webhook_url: str = ""
     metadata: dict = field(default_factory=dict)   # echoed back on the webhook
 
@@ -135,8 +134,6 @@ class SarvamProvider:
             "agent_variables": req.variables,
             "app_overrides": {"initial_language_name": c.language},
         }
-        if req.first_message:
-            app_config["app_overrides"]["initial_bot_message"] = req.first_message
         body = {"app_config": app_config,
                 "user_config": {"user_phone_number": req.to_number}}
         if req.webhook_url:
