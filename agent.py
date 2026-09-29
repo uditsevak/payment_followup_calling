@@ -10,12 +10,14 @@ Data reality this is built around (from the real Softcon export):
   - clients owe across MANY bills (avg ~6, up to 54) -> we say total + count, never line items
   - there is no reliable single due date -> we use DAYS OVERDUE of the oldest bill
   - only OVERDUE money is asked for: collectable = min(overdue, net) (PARSER_NOTES.md §4)
+  - figures are handed over as Hindi words (hindi.py): the exact amount, never rounded, and how
+    long it has been overdue said in months or years rather than as a number of days
   - Sarvam is weak on calendar dates -> we ask "kitne din mein?" and capture a day count
 """
 from __future__ import annotations
 from dataclasses import dataclass
 
-from parse import inr
+import hindi
 
 COMPANY = "Aura Clothing"
 AGENT_NAME = "Madhuri"
@@ -31,6 +33,8 @@ TONE = {
 }
 
 # Variables injected per call. These names must match the {{placeholders}} in Sarvam.
+# Values are spoken Hindi phrases, not digits: outstanding_amount is the exact amount in words,
+# bill_count a number word, oldest_days a period ("पाँच महीने").
 VARIABLES = ("customer_name", "outstanding_amount", "bill_count", "oldest_days", "tone_instruction")
 
 GREETING = ("Hello, am I speaking to {{customer_name}}? "
@@ -45,11 +49,12 @@ AI identity: If asked whether the agent is AI, it is confirmed honestly that the
 virtual assistant calling on behalf of """ + COMPANY + """, and the conversation is continued.
 
 LANGUAGE
-The conversation is held in natural, respectful Hindi.
-Amounts, numbers of days, and counts are spoken in English (for example "fifty seven thousand \
-six hundred ninety two rupees", "six bills", "five days"). Large amounts use the Indian system, \
-for example "three lakh twelve thousand rupees".
-The agent does not switch to full English otherwise.
+The conversation is held in natural, respectful Hindi, the way a Mumbai trader talks to a shop owner.
+Amounts, counts and time periods are always spoken in Hindi words, exactly as written in the facts \
+below (for example "पचानवे हज़ार पाँच सौ पचास रुपये", "चार bill", "पाँच महीने"). They are never \
+read out in English and never as digits.
+Everyday English business words such as bill, payment and account are fine.
+The agent does not switch to full English.
 
 Environment and situation
 Deployed on telephony; the agent calls customers on behalf of """ + COMPANY + """.
@@ -58,16 +63,14 @@ The customer's identity is not yet confirmed at call start.
 
 Facts
 The customer's name is {{customer_name}}.
-The overdue amount to collect is {{outstanding_amount}} rupees.
+The overdue amount is {{outstanding_amount}}.
+This exact amount is always stated as written. It is never rounded off, never approximated, and \
+never described as "about" or "लगभग".
 This is spread across {{bill_count}} overdue bills.
-The oldest of them is {{oldest_days}} days past its due date.
+The oldest of them has been pending for {{oldest_days}} past its due date.
+Time periods are always said in months or years, as given above. A number of days overdue is never said.
 Only this overdue amount is ever asked for. Bills still within their credit period are never mentioned.
 Individual bill numbers are NEVER read out. Only the TOTAL and the COUNT are stated.
-The agent works on behalf of """ + COMPANY + """ and cannot process payments directly on the \
-call; it can only confirm when the customer will pay.
-The agent cannot check live account or order systems; if the customer disputes the amount or \
-claims it is already paid, the case is logged for the """ + COMPANY + """ team to verify, and \
-no live lookup is claimed.
 
 Speaking style rules
 Response limit: responses are kept under 25 words per turn.
@@ -91,8 +94,9 @@ The caller is always assumed to be NOT {{customer_name}} unless there is explici
 
 Phase 2: Disclosure and payment ask
 The call purpose is disclosed: a call on behalf of """ + COMPANY + """ regarding pending payment.
-It is stated that {{bill_count}} bills are overdue, totalling {{outstanding_amount}} rupees, \
-and that the oldest is {{oldest_days}} days past its due date.
+It is stated that {{bill_count}} bills are overdue, {{outstanding_amount}} in total, pending \
+for {{oldest_days}}. For example: "आपके {{bill_count}} bill का {{outstanding_amount}} \
+{{oldest_days}} से pending है।"
 The user is asked whether the amount can be paid soon.
 If the user agrees to pay soon: Phase 3 is started.
 If the user hesitates or raises a concern: the nudge sequence below is used.
@@ -195,13 +199,12 @@ def context_from_snapshot(display_name: str, snap: dict) -> CallContext:
 
 
 def build_variables(ctx: CallContext) -> dict:
-    """The exact dict Sarvam gets per call. Keys must match {{placeholders}}."""
+    """The exact dict Sarvam gets per call. Keys must match {{placeholders}} (and the agent's variables)."""
     return {
         "customer_name": ctx.client_name,
-        "outstanding_amount": inr(ctx.amount),
-        "bill_count": str(ctx.bill_count),
-        # callable parties always have an overdue bill; the fallback just keeps it speakable
-        "oldest_days": str(ctx.oldest_days) if ctx.oldest_days is not None else "many",
+        "outstanding_amount": hindi.rupees(ctx.amount),
+        "bill_count": hindi.number(ctx.bill_count),
+        "oldest_days": hindi.duration(ctx.oldest_days),
         "tone_instruction": TONE.get(ctx.tone, TONE["reminder"]),
     }
 

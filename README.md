@@ -17,6 +17,7 @@ comes back to that party's page.
 | `db.py` | SQLite (`aura.db`): uploads as snapshots, parties, calls, promises, calling rounds |
 | `schedule.py` | Call outcomes, and whether a party can be called right now |
 | `agent.py` | The agent prompt (source of truth) and the per-call variables |
+| `hindi.py` | Hindi number words, lumpsum rounding, overdue time as months/years |
 | `voice.py` | Sarvam outbound-call API and webhook parsing |
 | `extract.py` | Turns Sarvam's disposition or the transcript into an outcome and promise date |
 | `orchestrate.py` | Starts one call; records its result when the webhook arrives |
@@ -75,6 +76,9 @@ Remove `TEST_DIAL_NUMBER` and restart only when you mean to call real customers.
 
 - A blank `Due` means the bill is still inside its 90-day credit period. It is never chased.
 - The agent asks for the **collectable** amount: `min(overdue, net)`, so returns are always netted.
+- The agent says figures in Hindi words: the exact collectable amount, never rounded (₹95,550 is
+  "पचानवे हज़ार पाँच सौ पचास रुपये"), and how long it's been overdue in months or years rather
+  than days (155 days is "पाँच महीने"). See `hindi.py`.
 - Age buckets use the oldest overdue bill: 1–30 days (reminder tone), 31–90 (firm),
   91–365 (escalated), over a year (final).
 - Priority is `collectable × age weight`. The weight uses rupee-weighted days overdue, capped at
@@ -101,11 +105,11 @@ python3 check_parser.py
 
 ## Sarvam agent configuration
 
-- **The prompt changed**: the agent now asks for the overdue amount and never mentions bills still
-  within term. Run `python3 agent.py`, paste the greeting and instructions into the agent, publish,
-  and set `SARVAM_APP_VERSION` to the new version.
-- Variables on the agent, exactly these five: `customer_name`, `outstanding_amount`,
-  `bill_count`, `oldest_days`, `tone_instruction`.
+- **After changing the prompt** in `agent.py`: run `python3 agent.py`, paste the greeting and
+  instructions into the agent, publish, and set `SARVAM_APP_VERSION` to the new version.
+- Variables on the agent, exactly these five: `customer_name`, `outstanding_amount`, `bill_count`,
+  `oldest_days`, `tone_instruction`. A variable missing on the agent makes every call fail with
+  "not found in agent variables".
 - Output variables read from the webhook: `call_disposition`, `promise_to_pay_date`, `call_summary`.
 - No tools. Don't add `call_ref` as a variable; calls are matched through webhook metadata.
 
