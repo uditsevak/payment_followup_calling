@@ -51,6 +51,7 @@ CALL_END_HOUR = _get("CALL_END_HOUR", 21, int)              # local time, exclus
 MAX_BATCH_SIZE = _get("MAX_BATCH_SIZE", 30, int)
 MAX_CONCURRENT_CALLS = _get("MAX_CONCURRENT_CALLS", 2, int)
 NO_RESULT_TIMEOUT_MINUTES = _get("NO_RESULT_TIMEOUT_MINUTES", 15, int)
+HISTORY_WINDOW_DAYS = _get("HISTORY_WINDOW_DAYS", 90, int)   # earlier calls the agent is told about
 COST_PER_CALL = _get("COST_PER_CALL", 10.0)                 # rupees, for the batch estimate only
 
 # When set, every call is dialled to this number instead of the party's phone.

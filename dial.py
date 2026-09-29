@@ -60,7 +60,7 @@ def main() -> int:
         print("--to is required: dial.py only ever calls a number you choose.")
         return 1
 
-    rendered = agent.render(agent.context_from_snapshot(row["display_name"], row))
+    rendered = agent.render(orchestrate.call_context(conn, row, test_mode=True, now=now))
     print(f"party      : {row['display_name']}  (collectable Rs {parse.inr(row['collectable_amount'] or 0)},"
           f" {row['overdue_bill_count']} overdue bills, oldest {row['oldest_days']} days, tone {row['tone']})")
     if row["reasons"]:
@@ -68,6 +68,7 @@ def main() -> int:
               f"{', '.join(schedule.label(x) for x in row['reasons'])}")
     print(f"dialling   : {orchestrate.e164(args.to)}  (test mode)")
     print(f"greeting   : {rendered['first_message']}")
+    print(f"history    : {rendered['variables']['call_history']}")
 
     webhook_url = os.getenv("SARVAM_WEBHOOK_URL", "")
     problem = orchestrate.webhook_problem(webhook_url)

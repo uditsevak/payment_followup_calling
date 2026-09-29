@@ -10,10 +10,21 @@ from datetime import date, datetime
 import requests
 
 import agent
+import config
 import db
 import extract
+import history
 import schedule as s
 import voice
+
+
+def call_context(conn, row: dict, test_mode: bool, now: datetime | None = None) -> agent.CallContext:
+    """Everything the agent is told about this party, including what happened on earlier calls."""
+    now = now or datetime.now()
+    attempts, promises = db.call_history(conn, row["party_id"], test_mode, now, config.HISTORY_WINDOW_DAYS)
+    ctx = agent.context_from_snapshot(row["display_name"], row)
+    ctx.history = history.build(attempts, promises, now.date())
+    return ctx
 
 
 def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
@@ -31,7 +42,7 @@ def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
     if not number:
         raise ValueError("party has no dialable phone")
 
-    rendered = agent.render(agent.context_from_snapshot(row["display_name"], row))
+    rendered = agent.render(call_context(conn, row, test_mode=bool(test_number)))
     call_ref = uuid.uuid4().hex[:12]
     req = voice.CallRequest(
         to_number=e164(number),

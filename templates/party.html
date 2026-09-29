@@ -65,6 +65,7 @@
           {% if a.status == "completed" %}{{ stamp(a.outcome, a.promise_date, big=True) }}{% endif %}
         </header>
         {% if a.summary %}<p class="summary">{{ a.summary }}</p>{% endif %}
+        {% if a.variables and a.variables.call_history %}<details class="raw"><summary>What the agent knew before this call</summary><p class="small">{{ a.variables.call_history }}</p></details>{% endif %}
         {% if a.status == "skipped" %}<p class="muted">Skipped: {{ a.skip_reason|reasons }}</p>{% endif %}
         {% if a.status == "failed" %}<p class="err">Couldn't start the call: {{ (a.error or "")[:300] }}</p>{% endif %}
         {% if a.status == "no_result" %}<p class="muted">No result came back from Sarvam within {{ config.NO_RESULT_TIMEOUT_MINUTES }} minutes.</p>{% endif %}

@@ -365,6 +365,23 @@ def get_party(conn, party_id: int) -> dict | None:
     return _row(conn.execute("SELECT * FROM parties WHERE id=?", (party_id,)).fetchone())
 
 
+def call_history(conn, party_id: int, test_mode: bool, now: datetime,
+                 window_days: int) -> tuple[list[dict], list[dict]]:
+    """Earlier completed calls and promises for the agent's briefing (history.py), oldest first.
+
+    Test calls only see test history and real calls only real history.
+    """
+    since = _ts(now - timedelta(days=window_days))
+    attempts = _rows(conn.execute(
+        "SELECT dialed_at, outcome, promise_date, summary FROM call_attempts WHERE party_id=?"
+        " AND test_mode=? AND status='completed' AND dialed_at >= ? ORDER BY dialed_at",
+        (party_id, int(test_mode), since)))
+    promises = _rows(conn.execute(
+        "SELECT promised_date, status FROM promises WHERE party_id=? AND test_mode=? AND created_at >= ?"
+        " ORDER BY id", (party_id, int(test_mode), since)))
+    return attempts, promises
+
+
 def snapshot_for(conn, import_id: int, party_id: int) -> dict | None:
     return _row(conn.execute("SELECT * FROM party_snapshots WHERE import_id=? AND party_id=?",
                              (import_id, party_id)).fetchone())
