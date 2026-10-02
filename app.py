@@ -44,6 +44,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)
 log = logging.getLogger("app")
 
 BASE = Path(__file__).parent
+# the Mac installer writes VERSION next to the code it unpacks; a checkout is "dev"
+APP_VERSION = (BASE / "VERSION").read_text().strip() if (BASE / "VERSION").exists() else "dev"
 UPLOADS = config.UPLOADS_DIR
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -287,7 +289,8 @@ templates.env.filters.update(
     bucket=lambda v: BUCKET_LABELS.get(v, v),
     pretty=lambda v: json.dumps(v, indent=2, ensure_ascii=False, default=str),
 )
-templates.env.globals.update(test_number=config.TEST_DIAL_NUMBER, config=config, OUTCOME_LABELS=OUTCOME_LABELS,
+templates.env.globals.update(test_number=config.TEST_DIAL_NUMBER, config=config, app_version=APP_VERSION,
+                             OUTCOME_LABELS=OUTCOME_LABELS,
                              STAMP_LABELS=STAMP_LABELS, RED_OUTCOMES=RED_OUTCOMES,
                              bucket_of=lambda days: snapshot.bucket_for(days)[0])
 # ?v= on static links changes whenever the files do, so browsers never keep a stale stylesheet
@@ -694,7 +697,14 @@ def backups_copied(request: Request):
 # ------------------------------------------------------------------- health
 @app.get("/health")
 def health():
-    return {"ok": True}
+    """Also tells the Mac's updater whether a restart is safe: not while calls are queued or ringing."""
+    conn = db.connect()
+    try:
+        busy = db.count_dialing(conn) > 0 or bool(
+            conn.execute("SELECT 1 FROM batches WHERE status='running' LIMIT 1").fetchone())
+    finally:
+        conn.close()
+    return {"ok": True, "version": APP_VERSION, "busy": busy}
 
 
 if __name__ == "__main__":

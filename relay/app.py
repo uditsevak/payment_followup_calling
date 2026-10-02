@@ -6,6 +6,8 @@ It exists so the owner's Mac never holds the Sarvam key or the balance:
   - keeps each result in an inbox until the Mac collects it, then deletes it
   - keeps the billing ledger: top-ups (added by you on /admin) and the cost of each call
   - refuses real calls when the balance is used up or outside calling hours (IST)
+  - serves the Mac app's code (GET /v1/app/bundle) and its one-time installer (GET /install.sh).
+    Render deploys only commits that passed checks.py, so the Mac only ever updates to those.
 
 What it stores: call ids, lengths and costs, top-ups, and results only until the Mac
 collects them (or INBOX_RETENTION_DAYS). No party names, phone numbers or amounts are kept.
@@ -15,8 +17,11 @@ On Render:    see render.yaml
 """
 from __future__ import annotations
 import base64
+import functools
+import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import math
@@ -25,6 +30,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,9 +38,10 @@ from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # shared voice.py at the repo root
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))                                       # shared voice.py at the repo root
 import voice  # noqa: E402
 
 load_dotenv()
@@ -348,6 +355,56 @@ def billing(request: Request):
         return {**balance(conn), "topups": topups, "months": _months(conn)}
     finally:
         conn.close()
+
+
+# ------------------------------------------------------- Mac app updates
+_NOT_SHIPPED = {"checks.py", "check_parser.py"}          # development-only files at the repo root
+
+
+def _bundle_files() -> list[Path]:
+    """The Mac app: top-level modules, pages, styles, requirements, and its launcher/uninstaller."""
+    files = [p for p in REPO.glob("*.py") if p.name not in _NOT_SHIPPED]
+    files += [p for d in ("templates", "static") for p in (REPO / d).rglob("*")
+              if p.is_file() and not p.name.startswith(".")]
+    files += [REPO / "requirements.txt", REPO / "mac" / "launcher.py", REPO / "mac" / "uninstall.sh"]
+    return sorted(set(files))
+
+
+@functools.lru_cache(maxsize=1)
+def build_bundle() -> tuple[bytes, str]:
+    """A byte-for-byte reproducible zip (fixed timestamps, sorted), so its SHA-256 is the version."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in _bundle_files():
+            info = zipfile.ZipInfo(path.relative_to(REPO).as_posix(), date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (0o755 if path.suffix == ".sh" else 0o644) << 16
+            z.writestr(info, path.read_bytes())
+    data = buf.getvalue()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+@app.get("/v1/app/version")
+def app_version(request: Request):
+    if not _client_ok(request):
+        return _denied()
+    data, sha = build_bundle()
+    return {"version": sha[:16], "sha256": sha, "size": len(data)}
+
+
+@app.get("/v1/app/bundle")
+def app_bundle(request: Request):
+    if not _client_ok(request):
+        return _denied()
+    data, sha = build_bundle()
+    return Response(data, media_type="application/zip", headers={"X-Bundle-SHA256": sha})
+
+
+@app.get("/install.sh")
+def install_script():
+    """Public on purpose: the script holds no secrets; it asks for the token when run."""
+    text = (REPO / "mac" / "install.sh").read_text().replace("__RELAY_URL__", PUBLIC_URL)
+    return Response(text, media_type="text/x-shellscript")
 
 
 # -------------------------------------------------------------------- admin
