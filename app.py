@@ -106,8 +106,16 @@ async def _sweep_stale_calls() -> None:
 
 
 def collect_results_once() -> int:
-    """Store finished calls waiting on the relay, then tell the relay to delete its copies."""
-    items = relay_client.fetch_results()
+    """Store finished calls waiting on the relay, then tell the relay to delete its copies.
+
+    Only calls placed from this Mac are asked for, so another copy of the app can't take them.
+    """
+    conn = db.connect()
+    try:
+        waiting = db.awaiting_results(conn)
+    finally:
+        conn.close()
+    items = relay_client.fetch_results(waiting)
     stored = []
     conn = db.connect()
     try:

@@ -305,6 +305,16 @@ def end_to_end() -> None:
               _wait(lambda: requests.get(relay + "/v1/results", headers=client).json()["results"] == [], timeout=15) is True)
         bal = requests.get(relay + "/v1/balance", headers=client).json()
         check("67 seconds charged as 2 minutes: Rs 100 -> Rs 91, once", bal["balance"] == 91 and bal["spent"] == 9)
+        r = requests.post(relay + "/v1/calls", headers=client, json={
+            "to_number": "+919999999999", "variables": {"customer_name": "X"},
+            "metadata": {"call_ref": "other-mac-1"}, "test_mode": True})
+        requests.post(f"{relay}/webhook/sarvam/hook-secret", json={
+            "attempt_id": r.json().get("attempt_id"), "status": "connected", "duration": 10,
+            "webhook_config": {"metadata": {"call_ref": "other-mac-1"}}})
+        time.sleep(8)                                    # longer than the Mac's busy collection interval
+        left = requests.get(relay + "/v1/results", headers=client, params={"refs": "other-mac-1"}).json()["results"]
+        check("another Mac's result is left for that Mac, not taken", len(left) == 1)
+        requests.post(relay + "/v1/results/ack", headers=client, json={"ids": [x["id"] for x in left]})
         check("Calls page shows the call and its cost", '<td class="num">₹9</td>' in mac.get(app + "/calls").text)
 
         # --- a test call: allowed to a registered number, never charged
@@ -315,7 +325,8 @@ def end_to_end() -> None:
             "attempt_id": r.json().get("attempt_id"), "status": "connected", "duration": 125,
             "webhook_config": {"metadata": {"call_ref": "test-1"}}})
         bal = requests.get(relay + "/v1/balance", headers=client).json()
-        check("test call to a registered number: priced, not charged", r.ok and bal["balance"] == 91 and bal["test_spent"] == 13.5)
+        check("test call to a registered number: priced, not charged",
+              r.ok and bal["balance"] == 91 and bal["test_spent"] == 13.5 + 4.5)
     finally:
         for p in procs:
             p.terminate()

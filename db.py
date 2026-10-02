@@ -681,6 +681,14 @@ def skip_attempt(conn, attempt_pk: int, reason: str, now: datetime | None = None
                  completed_at=_ts(now))
 
 
+def awaiting_results(conn, days: int = 30) -> list[str]:
+    """call_refs of calls placed from this Mac whose result hasn't arrived (ringing, or timed out)."""
+    since = _ts(datetime.now() - timedelta(days=days))
+    return [r[0] for r in conn.execute(
+        "SELECT call_ref FROM call_attempts WHERE status IN ('dialing','no_result') AND call_ref IS NOT NULL"
+        " AND dialed_at >= ? ORDER BY id", (since,))]
+
+
 def find_attempt(conn, attempt_id: str = "", call_ref: str = "") -> dict | None:
     for col, val in (("attempt_id", attempt_id), ("call_ref", call_ref)):
         if val:

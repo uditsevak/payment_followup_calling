@@ -293,14 +293,25 @@ async def sarvam_webhook(secret: str, request: Request):
 
 
 @app.get("/v1/results")
-def results(request: Request, limit: int = 50):
-    """Finished calls waiting for the Mac, oldest first."""
+def results(request: Request, limit: int = 50, refs: str = ""):
+    """Finished calls waiting for the Mac, oldest first.
+
+    refs (comma-separated call_refs) limits this to calls the asking Mac placed itself, so a
+    second copy of the app (e.g. a developer's) never takes the owner's results.
+    """
     if not _client_ok(request):
         return _denied()
+    wanted = [r for r in refs.split(",") if r][:500]
     conn = connect()
     try:
-        rows = conn.execute("SELECT id, payload, cost FROM inbox ORDER BY id LIMIT ?",
-                            (max(1, min(limit, 200)),)).fetchall()
+        if refs:
+            rows = conn.execute(
+                f"SELECT i.id, i.payload, i.cost FROM inbox i JOIN calls c ON c.id = i.call_id"
+                f" WHERE c.call_ref IN ({','.join('?' * len(wanted))}) ORDER BY i.id LIMIT ?",
+                (*wanted, max(1, min(limit, 200)))).fetchall() if wanted else []
+        else:
+            rows = conn.execute("SELECT id, payload, cost FROM inbox ORDER BY id LIMIT ?",
+                                (max(1, min(limit, 200)),)).fetchall()
         return {"results": [{"id": r["id"], "payload": json.loads(r["payload"]), "cost": r["cost"]} for r in rows]}
     finally:
         conn.close()

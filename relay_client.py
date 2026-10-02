@@ -116,9 +116,11 @@ def billing() -> dict | None:
 
 
 # ---------------------------------------------------------------- results
-def fetch_results(limit: int = 50) -> list[dict]:
-    """Finished calls waiting on the relay: [{id, payload, cost}]."""
-    r = _call("GET", "/v1/results", params={"limit": limit})
+def fetch_results(call_refs: list[str], limit: int = 50) -> list[dict]:
+    """Finished calls waiting on the relay, for these calls only: [{id, payload, cost}]."""
+    if not call_refs:
+        return []
+    r = _call("GET", "/v1/results", params={"limit": limit, "refs": ",".join(call_refs[:500])})
     if not r.ok:
         raise RelayError(f"couldn't collect results: {_message(r)}")
     return r.json()["results"]
