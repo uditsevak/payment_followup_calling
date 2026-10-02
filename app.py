@@ -349,7 +349,8 @@ def queue_page(request: Request):
 # ------------------------------------------------------------------- batches
 def _calling_problem() -> str | None:
     """Why a calling round can't start right now, in words for staff."""
-    if problem := relay_client.problem(config.TEST_DIAL_NUMBER):
+    test_number = orchestrate.e164(config.TEST_DIAL_NUMBER) if config.TEST_DIAL_NUMBER else ""
+    if problem := relay_client.problem(test_number):
         return f"Calls can't start: {problem}."
     if not config.TEST_DIAL_NUMBER:
         b = relay_client.balance(max_age=0)

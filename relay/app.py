@@ -48,12 +48,22 @@ def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
 
 
+def _e164(raw: str) -> str:
+    """'98765 43210', '919876543210' and '+91 98765-43210' all become '+919876543210'."""
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 10:
+        return "+91" + digits
+    if len(digits) == 12 and digits.startswith("91"):
+        return "+" + digits
+    return "+" + digits if digits else ""
+
+
 DB_PATH = _env("RELAY_DB_PATH", "relay.db")
 CLIENT_TOKEN = _env("CLIENT_TOKEN")              # the Mac app's key
 ADMIN_PASSWORD = _env("ADMIN_PASSWORD")          # yours, for /admin
 WEBHOOK_SECRET = _env("WEBHOOK_SECRET")          # in the webhook URL given to Sarvam
 PUBLIC_URL = (_env("PUBLIC_URL") or _env("RENDER_EXTERNAL_URL")).rstrip("/")
-TEST_NUMBERS = {n.strip() for n in _env("TEST_NUMBERS").split(",") if n.strip()}
+TEST_NUMBERS = {_e164(n) for n in _env("TEST_NUMBERS").split(",") if n.strip()}
 COST_PER_MINUTE = float(_env("COST_PER_MINUTE", "4.5"))
 CALL_START_HOUR = int(_env("CALL_START_HOUR", "9"))
 CALL_END_HOUR = int(_env("CALL_END_HOUR", "21"))
@@ -171,7 +181,7 @@ def ping(request: Request, test_number: str = ""):
         sarvam = str(e)
     return {"ok": True, "sarvam_problem": sarvam,
             "webhook_ready": bool(PUBLIC_URL and WEBHOOK_SECRET),
-            "test_number_allowed": (test_number in TEST_NUMBERS) if test_number else None,
+            "test_number_allowed": (_e164(test_number) in TEST_NUMBERS) if test_number else None,
             "within_calling_hours": within_calling_hours()}
 
 

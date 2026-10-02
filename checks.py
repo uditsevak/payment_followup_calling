@@ -323,6 +323,9 @@ def relay_hours() -> None:
     check("21:00 IST closed", not relay.within_calling_hours(datetime(2026, 10, 2, 21, 0, tzinfo=ist)))
     check("03:30 UTC is 09:00 IST: open", relay.within_calling_hours(datetime(2026, 10, 2, 3, 30, tzinfo=timezone.utc)))
     check("16:00 UTC is 21:30 IST: closed", not relay.within_calling_hours(datetime(2026, 10, 2, 16, 0, tzinfo=timezone.utc)))
+    check("TEST_NUMBERS accepted in any common format",
+          {relay._e164(n) for n in ("+919876543210", "9876543210", "98765 43210", "+91 98765-43210", "919876543210")}
+          == {"+919876543210"})
 
 
 if __name__ == "__main__":
