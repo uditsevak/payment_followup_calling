@@ -7,7 +7,7 @@
 <section class="pagehead">
   <div>
     <h1>Call {{ n }} {{ "party" if n == 1 else "parties" }}?</h1>
-    <p class="sub">Asking for {{ total|inr }} in total · about {{ cost|inr }} in call charges</p>
+    <p class="sub">Asking for {{ total|inr }} in total · about {{ cost|money }} in call charges{% if not test_number and balance %} · balance {{ balance.balance|money }}{% endif %}</p>
   </div>
 </section>
 

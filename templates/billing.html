@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Balance · Aura collections{% endblock %}
+{% block content %}
+<section class="pagehead">
+  <div>
+    <h1>Balance</h1>
+    <p class="sub">Calls cost {{ config.COST_PER_MINUTE|money }} per minute, counted per started minute: a 67-second call is 2 minutes, {{ (2 * config.COST_PER_MINUTE)|money }}. Test calls are never charged.</p>
+  </div>
+</section>
+
+{% if balance.balance <= 0 %}
+<div class="flash error">The balance is used up, so no new calls can start. Contact the team that runs this dashboard to add money.</div>
+{% elif balance.low %}
+<div class="flash error">The balance is running low. Contact the team that runs this dashboard to add money.</div>
+{% endif %}
+
+<section class="totals" aria-label="Balance">
+  <div><div class="fig">{{ balance.balance|money }}</div><div class="fig-label">Left for calls</div></div>
+  <div><div class="fig">{{ balance.added|money }}</div><div class="fig-label">Added in total</div></div>
+  <div><div class="fig">{{ balance.spent|money }}</div><div class="fig-label">Spent on calls</div></div>
+  <div><div class="fig">{{ balance.test_spent|money }}</div><div class="fig-label">Test calls, not charged</div></div>
+</section>
+
+<section class="block two">
+  <div class="sheet">
+    <h2>Money added</h2>
+    {% if topups %}
+    <table class="mini">
+      <thead><tr><th>Date</th><th class="num">Amount</th><th>Note</th></tr></thead>
+      <tbody>
+        {% for t in topups %}
+        <tr><td>{{ t.created_at|dt }}</td><td class="num">{{ t.amount|money }}</td><td class="muted">{{ t.note }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">Nothing added yet.</p>
+    {% endif %}
+  </div>
+  <div class="sheet">
+    <h2>Spent by month</h2>
+    {% if months %}
+    <table class="mini">
+      <thead><tr><th>Month</th><th class="num">Calls</th><th class="num">Minutes</th><th class="num">Cost</th></tr></thead>
+      <tbody>
+        {% for m in months %}
+        <tr><td>{{ m.label }}</td><td class="num">{{ m.calls }}</td><td class="num">{{ m.minutes }}</td><td class="num">{{ m.cost|money }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">No charged calls yet.</p>
+    {% endif %}
+  </div>
+</section>
+
+<p class="hint block">Every call's cost is on the <a href="/calls?mode=real">Calls</a> page.</p>
+{% endblock %}

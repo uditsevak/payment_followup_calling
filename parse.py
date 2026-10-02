@@ -267,6 +267,13 @@ def inr(n: float) -> str:
     return sign + ",".join(parts) + "," + tail
 
 
+def money(v: float | None) -> str:
+    """Rupees with Indian grouping, paise only when needed: 4986.5 -> ₹4,986.50, 9 -> ₹9."""
+    v = round(v or 0, 2)
+    whole, paise = divmod(round(abs(v) * 100), 100)
+    return ("−" if v < 0 else "") + "₹" + inr(whole) + (f".{paise:02d}" if paise else "")
+
+
 def _to_float(s: str) -> float | None:
     try:
         return float((s or "").replace(",", ""))

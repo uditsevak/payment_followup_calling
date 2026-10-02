@@ -26,7 +26,8 @@ class CallRequest:
 class CallResult:
     """Built from the webhook, not from start_call."""
     answered: bool
-    transcript: str = ""
+    transcript: str = ""            # for display: Hindi where Sarvam gives it
+    transcript_en: str = ""         # Sarvam's English rendering, for keyword fallback
     attempt_id: str = ""
     raw: dict = field(default_factory=dict)
     # Sarvam's agent reports its own structured result — more reliable than
@@ -42,13 +43,15 @@ class CallResult:
 def parse_sarvam_webhook(payload: dict) -> CallResult:
     """Map Sarvam's end-of-call payload. Field names confirmed from a real call."""
     turns = payload.get("interaction_transcript") or []
-    lines = []
+    lines, lines_en = [], []
     for t in turns:
         if not isinstance(t, dict):
             continue
-        text = t.get("indic_text") or t.get("en_text") or ""
-        if text:
-            lines.append(f"[{t.get('role', '?')}] {text}")
+        role = t.get("role", "?")
+        if text := t.get("indic_text") or t.get("en_text") or "":
+            lines.append(f"[{role}] {text}")
+        if text_en := t.get("en_text") or "":
+            lines_en.append(f"[{role}] {text_en}")
     transcript = "\n".join(lines)
 
     oav = payload.get("output_agent_variables") or payload.get("final_agent_variables") or {}
@@ -59,6 +62,7 @@ def parse_sarvam_webhook(payload: dict) -> CallResult:
     return CallResult(
         answered=answered,
         transcript=transcript,
+        transcript_en="\n".join(lines_en),
         attempt_id=str(payload.get("attempt_id") or ""),
         raw=payload,
         disposition=str(oav.get("call_disposition") or ""),

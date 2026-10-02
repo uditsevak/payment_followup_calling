@@ -7,6 +7,7 @@ The ngrok URL is public, so everything except /webhook/sarvam and /health requir
 DASHBOARD_PASSWORD login.
 """
 from __future__ import annotations
+import asyncio
 import hmac
 import json
 import logging
@@ -14,7 +15,7 @@ import os
 import re
 import secrets
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -82,6 +83,25 @@ GROUP_ORDER = ("not_yet_due", "below_threshold", "high_value", "no_phone", "land
                "recent_attempt", "attempts_exhausted")
 
 
+def _expire_stale_calls() -> int:
+    conn = db.connect()
+    try:
+        return db.expire_stale_dialing(conn)
+    finally:
+        conn.close()
+
+
+async def _sweep_stale_calls() -> None:
+    """Calls whose result never came back become "No result" even when no calling round is
+    running (after a restart, or a dial.py call), so a party is never stuck "in progress"."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await run_in_threadpool(_expire_stale_calls)
+        except Exception:
+            log.exception("stale-call sweep failed")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     HOOKS.mkdir(parents=True, exist_ok=True)
@@ -90,13 +110,16 @@ async def lifespan(_app: FastAPI):
     try:
         if n := db.interrupt_unfinished(conn):
             log.warning("%d batch(es) left running by a previous run were marked interrupted", n)
+        db.expire_stale_dialing(conn)
     finally:
         conn.close()
+    sweeper = asyncio.create_task(_sweep_stale_calls())
     if not os.getenv("DASHBOARD_PASSWORD"):
         log.warning("DASHBOARD_PASSWORD is not set: nobody can log in")
     if config.TEST_DIAL_NUMBER:
         log.warning("TEST MODE: every call dials %s", config.TEST_DIAL_NUMBER)
     yield
+    sweeper.cancel()
 
 
 app = FastAPI(title="Aura collections", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -173,6 +196,7 @@ def _fmt_dshort(value) -> str:
 
 templates.env.filters.update(
     inr=_fmt_inr,
+    money=parse.money,
     num=lambda v: parse.inr(v or 0),
     phone=_fmt_phone,
     dt=_fmt_dt,
@@ -189,10 +213,19 @@ templates.env.filters.update(
 templates.env.globals.update(test_number=config.TEST_DIAL_NUMBER, config=config, OUTCOME_LABELS=OUTCOME_LABELS,
                              STAMP_LABELS=STAMP_LABELS, RED_OUTCOMES=RED_OUTCOMES,
                              bucket_of=lambda days: snapshot.bucket_for(days)[0])
+# ?v= on static links changes whenever the files do, so browsers never keep a stale stylesheet
+templates.env.globals["asset_v"] = str(int(max((BASE / "static" / f).stat().st_mtime
+                                             for f in ("style.css", "app.js"))))
 
 
 def render(request: Request, name: str, status_code: int = 200, **ctx) -> HTMLResponse:
     ctx["flash"] = request.session.pop("flash", None)
+    if request.session.get("user") and "balance" not in ctx:      # the counter in the top bar
+        conn = db.connect()
+        try:
+            ctx["balance"] = db.balance(conn)
+        finally:
+            conn.close()
     return templates.TemplateResponse(request, name, ctx, status_code=status_code)
 
 
@@ -265,6 +298,14 @@ def queue_page(request: Request):
 
 
 # ------------------------------------------------------------------- batches
+def _balance_left() -> float:
+    conn = db.connect()
+    try:
+        return db.balance(conn)["balance"]
+    finally:
+        conn.close()
+
+
 def _sarvam_problem() -> str | None:
     try:
         voice.SarvamConfig.from_env()
@@ -290,13 +331,15 @@ def confirm_batch(request: Request, party_ids: list[int] = Form(default=[])):
     blocked = [r for r in chosen if not r["callable"]]
     if blocked:
         problems.append("Some selected parties can no longer be called. Go back and reselect.")
+    if not config.TEST_DIAL_NUMBER and _balance_left() <= 0:
+        problems.append("The balance is used up. Add money before calling.")
     if sarvam := _sarvam_problem():
         problems.append(f"Sarvam is not configured: {sarvam}")
     elif not problems and (hook := orchestrate.webhook_problem(os.getenv("SARVAM_WEBHOOK_URL", ""))):
         problems.append(f"Call results can't reach the dashboard: {hook}")
     return render(request, "confirm_batch.html", active="queue", chosen=chosen, blocked=blocked,
                   problems=problems, total=sum(r["collectable_amount"] or 0 for r in chosen),
-                  cost=len(chosen) * config.COST_PER_CALL,
+                  cost=len(chosen) * config.EST_MINUTES_PER_CALL * config.COST_PER_MINUTE,
                   outside_hours=not config.TEST_DIAL_NUMBER and not schedule.within_calling_hours())
 
 
@@ -308,6 +351,9 @@ def _start_batch(request: Request, party_ids: list[int], back_to: str) -> Redire
         return back(back_to)
     if problem := orchestrate.webhook_problem(os.getenv("SARVAM_WEBHOOK_URL", "")):
         flash(request, f"Not started. Call results can't reach the dashboard: {problem}", "error")
+        return back(back_to)
+    if not config.TEST_DIAL_NUMBER and _balance_left() <= 0:
+        flash(request, "Not started. The balance is used up; add money before calling.", "error")
         return back(back_to)
     conn = db.connect()
     try:
@@ -536,6 +582,46 @@ def import_page(request: Request, import_id: int):
     finally:
         conn.close()
     return render(request, "import_detail.html", active="imports", imp=imp, stats=stats, diff=diff)
+
+
+
+# ------------------------------------------------------------ calls + balance
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.get("/calls", response_class=HTMLResponse)
+def calls_page(request: Request, date_from: str = "", date_to: str = "", q: str = "", outcome: str = "",
+               salesperson: str = "", mode: str = "all"):
+    f = {"date_from": date_from if _DATE.match(date_from) else "",
+         "date_to": date_to if _DATE.match(date_to) else "",
+         "q": q.strip()[:80], "outcome": outcome if outcome in OUTCOME_LABELS else "",
+         "salesperson": salesperson, "mode": mode if mode in ("all", "real", "test") else "all"}
+    conn = db.connect()
+    try:
+        rows = db.calls(conn, **f)
+        people = db.salespersons(conn)
+    finally:
+        conn.close()
+    totals = {
+        "calls": len(rows),
+        "connected": sum(1 for r in rows if r["outcome"] and r["outcome"] != schedule.NO_ANSWER),
+        "promised": sum(1 for r in rows if r["outcome"] == schedule.PROMISED),
+        "minutes": sum(db.billed_minutes(r["duration"]) for r in rows),
+        "cost": sum(r["cost"] or 0 for r in rows),
+        "test_cost": sum(r["cost"] or 0 for r in rows if r["test_mode"]),
+        "by_outcome": Counter(r["outcome"] for r in rows if r["outcome"]),
+    }
+    return render(request, "calls.html", active="calls", rows=rows, f=f, totals=totals, salespersons=people)
+
+
+@app.get("/billing", response_class=HTMLResponse)
+def billing_page(request: Request):
+    conn = db.connect()
+    try:
+        topups, months = db.list_topups(conn), db.spending_by_month(conn)
+    finally:
+        conn.close()
+    return render(request, "billing.html", active="billing", topups=topups, months=months)
 
 
 # ------------------------------------------------------------------- webhook

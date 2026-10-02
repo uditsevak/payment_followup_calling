@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% from "_macros.html" import stamp %}
+{% block title %}Calls · Aura collections{% endblock %}
+{% block content %}
+<section class="pagehead">
+  <div>
+    <h1>Calls</h1>
+    <p class="sub">Every call and what came of it. Filter to find any conversation; open a party for the full transcript.</p>
+  </div>
+</section>
+
+<form method="get" action="/calls" class="sheet filters">
+  <label>From <input type="date" name="date_from" value="{{ f.date_from }}"></label>
+  <label>To <input type="date" name="date_to" value="{{ f.date_to }}"></label>
+  <label>Party <input type="search" name="q" value="{{ f.q }}" placeholder="Name contains"></label>
+  <label>Result
+    <select name="outcome">
+      <option value="">Any result</option>
+      {% for key, text in OUTCOME_LABELS.items() %}<option value="{{ key }}" {% if f.outcome == key %}selected{% endif %}>{{ text }}</option>{% endfor %}
+    </select>
+  </label>
+  {% if salespersons|length > 1 %}
+  <label>Salesperson
+    <select name="salesperson">
+      <option value="">All</option>
+      {% for s in salespersons %}<option {% if f.salesperson == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <label>Show
+    <select name="mode">
+      <option value="all" {% if f.mode == "all" %}selected{% endif %}>Real and test calls</option>
+      <option value="real" {% if f.mode == "real" %}selected{% endif %}>Real calls only</option>
+      <option value="test" {% if f.mode == "test" %}selected{% endif %}>Test calls only</option>
+    </select>
+  </label>
+  <div class="filter-actions">
+    <button class="btn primary">Filter</button>
+    <a class="btn" href="/calls">Clear</a>
+  </div>
+</form>
+
+<section class="totals block" aria-label="Totals for these calls">
+  <div><div class="fig">{{ totals.calls }}</div><div class="fig-label">Calls · {{ totals.connected }} answered</div></div>
+  <div><div class="fig">{{ totals.promised }}</div><div class="fig-label">Promised to pay</div></div>
+  <div><div class="fig">{{ totals.minutes }}</div><div class="fig-label">Minutes charged</div></div>
+  <div>
+    <div class="fig">{{ totals.cost|money }}</div>
+    <div class="fig-label">Call cost{% if totals.test_cost %} · {{ totals.test_cost|money }} of it test calls, not charged{% endif %}</div>
+  </div>
+</section>
+
+{% if totals.by_outcome %}
+<p class="tally">
+  {% for key, n in totals.by_outcome.most_common() %}<span class="chip">{{ key|outcome }} · {{ n }}</span>{% endfor %}
+</p>
+{% endif %}
+
+{% if rows %}
+<div class="table-wrap">
+  <table class="calls">
+    <thead>
+      <tr><th>When</th><th>Party</th><th>Result</th><th class="num">Length</th><th class="num">Cost</th><th>Summary</th></tr>
+    </thead>
+    <tbody>
+      {% for c in rows %}
+      <tr>
+        <td class="nowrap">{{ c.dialed_at|dt }}{% if c.test_mode %} <span class="tag test">Test</span>{% endif %}</td>
+        <td><a class="party" href="/parties/{{ c.party_id }}">{{ c.display_name }}</a></td>
+        <td>{% if c.status == "completed" %}{{ stamp(c.outcome, c.promise_date) }}{% else %}<span class="muted">{{ c.status|status }}</span>{% endif %}</td>
+        <td class="num">{% if c.duration %}{{ c.duration|round|int }}s{% endif %}</td>
+        <td class="num">{% if c.cost is not none %}{{ c.cost|money }}{% endif %}</td>
+        <td class="summary-cell">{{ c.summary or "" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="empty-inline">No calls match these filters.</p>
+{% endif %}
+{% endblock %}

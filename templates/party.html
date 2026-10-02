@@ -59,7 +59,7 @@
           <div>
             <div class="callwhen">{{ (a.dialed_at or a.created_at)|dt }}{% if a.test_mode %} <span class="tag test">Test call</span>{% endif %}</div>
             <div class="muted small">
-              {{ a.status|status }}{% if a.duration %} · {{ a.duration|round|int }}s{% endif %}{% if a.dialed_number %} · rang <span class="mono">{{ a.dialed_number|phone }}</span>{% endif %}
+              {{ a.status|status }}{% if a.duration %} · {{ a.duration|round|int }}s{% endif %}{% if a.cost %} · {{ a.cost|money }}{% if a.test_mode %} (not charged){% endif %}{% endif %}{% if a.dialed_number %} · rang <span class="mono">{{ a.dialed_number|phone }}</span>{% endif %}
             </div>
           </div>
           {% if a.status == "completed" %}{{ stamp(a.outcome, a.promise_date, big=True) }}{% endif %}

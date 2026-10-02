@@ -63,6 +63,10 @@ def run(batch_id: int, provider: voice.Provider, sleep=time.sleep, clock=datetim
             if reasons:
                 db.skip_attempt(conn, att["id"], ",".join(reasons), now)
                 continue
+            # prepaid: real calls stop once the balance is used up (test calls are never charged)
+            if not test_number and db.balance(conn)["balance"] <= 0:
+                db.skip_attempt(conn, att["id"], "balance_used_up", now)
+                continue
             try:
                 orchestrate.dispatch(conn, att, provider, test_number=test_number)
             except Exception as e:                        # attempt already marked failed

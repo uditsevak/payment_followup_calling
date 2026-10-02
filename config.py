@@ -52,7 +52,9 @@ MAX_BATCH_SIZE = _get("MAX_BATCH_SIZE", 30, int)
 MAX_CONCURRENT_CALLS = _get("MAX_CONCURRENT_CALLS", 2, int)
 NO_RESULT_TIMEOUT_MINUTES = _get("NO_RESULT_TIMEOUT_MINUTES", 15, int)
 HISTORY_WINDOW_DAYS = _get("HISTORY_WINDOW_DAYS", 90, int)   # earlier calls the agent is told about
-COST_PER_CALL = _get("COST_PER_CALL", 10.0)                 # rupees, for the batch estimate only
+COST_PER_MINUTE = _get("COST_PER_MINUTE", 4.5)             # rupees per STARTED minute (67s = 2 min)
+EST_MINUTES_PER_CALL = _get("EST_MINUTES_PER_CALL", 2, int)  # for the batch cost estimate only
+LOW_BALANCE = _get("LOW_BALANCE", 500.0)                    # the balance shows red below this
 
 # When set, every call is dialled to this number instead of the party's phone.
 TEST_DIAL_NUMBER = os.getenv("TEST_DIAL_NUMBER", "").strip()

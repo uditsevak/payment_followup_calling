@@ -10,6 +10,7 @@ salesperson A's file never deactivates B's import or closes B's promises.
 from __future__ import annotations
 import dataclasses
 import json
+import math
 import os
 import sqlite3
 from collections import defaultdict
@@ -120,6 +121,7 @@ CREATE TABLE IF NOT EXISTS call_attempts (
     transcript TEXT,                             -- [{role, en, indic}]
     call_status TEXT,
     duration REAL,
+    cost REAL,                                   -- rupees, fixed when the call ends
     raw_payload TEXT,
     error TEXT,
     created_at TEXT NOT NULL,
@@ -128,6 +130,12 @@ CREATE TABLE IF NOT EXISTS call_attempts (
 );
 CREATE INDEX IF NOT EXISTS attempts_party ON call_attempts(party_id, id);
 CREATE INDEX IF NOT EXISTS attempts_status ON call_attempts(status);
+CREATE TABLE IF NOT EXISTS topups (
+    id INTEGER PRIMARY KEY,
+    amount REAL NOT NULL,                        -- rupees added; negative corrects a mistake
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS promises (
     id INTEGER PRIMARY KEY,
     party_id INTEGER NOT NULL REFERENCES parties(id),
@@ -146,7 +154,7 @@ _JSON_COLS = {"phones", "warnings", "exclusion_reasons", "transcript", "variable
 _SNAPSHOT_COLS = [f.name for f in dataclasses.fields(snapshot.Snapshot) if f.name != "name_key"]
 _ATTEMPT_EDITABLE = {"status", "skip_reason", "test_mode", "dialed_number", "attempt_id", "call_ref",
                      "variables", "outcome", "disposition", "promise_date", "summary", "transcript",
-                     "call_status", "duration", "raw_payload", "error", "dialed_at", "completed_at"}
+                     "call_status", "duration", "cost", "raw_payload", "error", "dialed_at", "completed_at"}
 _PARTY_EDITABLE = {"do_not_call", "manual_hold", "disputed", "hold_reason", "snooze_until", "notes",
                    "primary_phone"}
 _COUNTED = ("dialing", "completed", "no_result")  # attempts that reached the phone network
@@ -163,7 +171,23 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")    # web requests + batch worker thread
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a database was created (CREATE TABLE IF NOT EXISTS won't)."""
+    if "cost" in {r["name"] for r in conn.execute("PRAGMA table_info(call_attempts)")}:
+        return
+    try:
+        with conn:
+            conn.execute("ALTER TABLE call_attempts ADD COLUMN cost REAL")
+            # calls made before billing existed are priced at today's rate
+            for r in conn.execute("SELECT id, duration FROM call_attempts WHERE status='completed'").fetchall():
+                conn.execute("UPDATE call_attempts SET cost=? WHERE id=?", (call_cost(r["duration"]), r["id"]))
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e):             # another connection migrated first
+            raise
 
 
 def _ts(now: datetime | None = None) -> str:
@@ -653,3 +677,76 @@ def create_promise(conn, party_id: int, call_attempt_pk: int, promised_date: dat
         conn.execute("INSERT INTO promises(party_id, call_attempt_id, promised_date, amount, test_mode,"
                      " status, created_at) VALUES (?,?,?,?,?,'open',?)",
                      (party_id, call_attempt_pk, promised_date.isoformat(), amount, int(test_mode), _ts()))
+
+
+# ------------------------------------------------------------------ billing
+def billed_minutes(duration: float | None) -> int:
+    """Charged per STARTED minute, like Sarvam bills: 67 seconds = 2 minutes. No talk time, no charge."""
+    return math.ceil(duration / 60) if duration and duration > 0 else 0
+
+
+def call_cost(duration: float | None) -> float:
+    return round(billed_minutes(duration) * config.COST_PER_MINUTE, 2)
+
+
+def add_topup(conn, amount: float, note: str = "", now: datetime | None = None) -> None:
+    with conn:
+        conn.execute("INSERT INTO topups(amount, note, created_at) VALUES (?,?,?)",
+                     (round(amount, 2), note.strip(), _ts(now)))
+
+
+def list_topups(conn) -> list[dict]:
+    return _rows(conn.execute("SELECT * FROM topups ORDER BY id DESC"))
+
+
+def balance(conn) -> dict:
+    """Money added minus the cost of real calls. Test-mode calls are shown but never charged."""
+    added = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM topups").fetchone()[0]
+    spent, test_spent = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN test_mode=0 THEN cost END), 0),"
+        " COALESCE(SUM(CASE WHEN test_mode=1 THEN cost END), 0) FROM call_attempts").fetchone()
+    left = round(added - spent, 2)
+    return {"added": added, "spent": spent, "test_spent": test_spent, "balance": left,
+            "low": left < config.LOW_BALANCE}
+
+
+def spending_by_month(conn) -> list[dict]:
+    """Real calls only, newest month first."""
+    months: dict[str, dict] = {}
+    for r in conn.execute("SELECT dialed_at, duration, cost FROM call_attempts"
+                          " WHERE test_mode=0 AND cost IS NOT NULL ORDER BY dialed_at DESC"):
+        key = r["dialed_at"][:7]
+        m = months.setdefault(key, {"label": datetime.strptime(key, "%Y-%m").strftime("%b %Y"),
+                                    "calls": 0, "minutes": 0, "cost": 0.0})
+        m["calls"] += 1
+        m["minutes"] += billed_minutes(r["duration"])
+        m["cost"] += r["cost"]
+    return list(months.values())
+
+
+def calls(conn, date_from: str = "", date_to: str = "", q: str = "", outcome: str = "",
+          salesperson: str = "", mode: str = "all") -> list[dict]:
+    """Calls that reached the phone network, newest first, for the Calls page filters."""
+    where = ["a.status IN ('dialing','completed','no_result')"]
+    params: list = []
+    if date_from:
+        where.append("date(a.dialed_at) >= ?"); params.append(date_from)
+    if date_to:
+        where.append("date(a.dialed_at) <= ?"); params.append(date_to)
+    if q:
+        where.append("p.display_name LIKE ?"); params.append(f"%{q}%")
+    if outcome:
+        where.append("a.outcome = ?"); params.append(outcome)
+    if salesperson:
+        where.append("p.salesperson = ?"); params.append(salesperson)
+    if mode in ("real", "test"):
+        where.append("a.test_mode = ?"); params.append(int(mode == "test"))
+    return _rows(conn.execute(
+        "SELECT a.id, a.party_id, a.dialed_at, a.status, a.outcome, a.promise_date, a.summary, a.duration,"
+        " a.cost, a.test_mode, p.display_name, p.salesperson FROM call_attempts a"
+        f" JOIN parties p ON p.id = a.party_id WHERE {' AND '.join(where)} ORDER BY a.dialed_at DESC", params))
+
+
+def salespersons(conn) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT DISTINCT salesperson FROM parties WHERE salesperson <> ''"
+                                       " ORDER BY salesperson")]

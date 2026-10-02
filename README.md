@@ -22,6 +22,7 @@ comes back to that party's page.
 | `extract.py` | Turns Sarvam's disposition or the transcript into an outcome and promise date |
 | `orchestrate.py` | Builds the variables sent to Sarvam, starts one call, records its result |
 | `worker.py` | Runs a calling round in the background |
+| `topup.py` | Records money added to the calling balance; shows the balance |
 | `dial.py` | Debugging: place one party's call to your own number |
 | `check_parser.py` | Regression check of the parser against the reference export |
 
@@ -69,7 +70,10 @@ Remove `TEST_DIAL_NUMBER` and restart only when you mean to call real customers.
 2. **Call queue**: "Ready to call" is ranked. Tick parties, then **Review calls**, then
    **Call N parties**. At most 30 per round.
 3. **Calling round**: updates live. **Stop remaining calls** stops the ones not yet dialled.
-4. **Party page**: the account, bills, every call with its transcript (Hindi or English),
+4. **Calls**: every call with its summary, result, length and cost. Filter by dates, party, result,
+   salesperson, and real or test calls; the totals follow the filter.
+5. **Balance** (top bar): money left for calls. It turns red below ₹500 and new calls stop at ₹0.
+6. **Party page**: the account, bills, every call with its transcript (Hindi or English),
    promises, and calling controls (do not call, on hold, disputed, snooze, phone numbers, notes).
 
 ## How the numbers are worked out
@@ -119,6 +123,24 @@ python3 check_parser.py
   "not found in agent variables".
 - Output variables read from the webhook: `call_disposition`, `promise_to_pay_date`, `call_summary`.
 - No tools. Don't add `call_ref` as a variable; calls are matched through webhook metadata.
+
+## Balance and call costs
+
+Calls cost ₹4.5 per minute, counted per started minute: a 67-second call is 2 minutes, ₹9. Calls
+with no talk time cost nothing, and test-mode calls are shown but never charged. Each call's cost is
+fixed when it ends, so changing `COST_PER_MINUTE` in `.env` never reprices old calls.
+
+Money is added only from the command line, on the machine where the app runs, so the customer
+can't top themselves up:
+
+```bash
+python3 topup.py                         # balance and history
+python3 topup.py 5000 "UPI ref 41234"    # add Rs 5,000
+python3 topup.py -250 "entered twice"    # a negative amount corrects a mistake
+```
+
+At ₹0 the dashboard won't start new calls, and a running round skips the rest ("Balance used up").
+Calls already ringing still finish.
 
 ## One call from the command line
 

@@ -113,7 +113,7 @@ def record_webhook(conn, payload: dict, now: datetime | None = None) -> dict | N
         outcome=oc.outcome, disposition=result.disposition,
         promise_date=oc.promise_date.isoformat() if oc.promise_date else None,
         summary=result.summary, transcript=transcript, call_status=result.status,
-        duration=result.duration, raw_payload=payload,
+        duration=result.duration, cost=db.call_cost(result.duration), raw_payload=payload,
         completed_at=now.isoformat(timespec="seconds"))
     party = db.get_party(conn, att["party_id"])
     report = {"duplicate": not first_delivery, "attempt": att["id"], "party_id": att["party_id"],
@@ -143,7 +143,7 @@ def outcome_of(result: voice.CallResult, today: date) -> extract.Outcome:
     """Trust the agent's own disposition when it gives one; else read the transcript."""
     mapped = extract.from_disposition(result.disposition)
     if mapped is None:
-        return extract.extract(result.transcript, result.answered, today)
+        return extract.extract(result.transcript_en or result.transcript, result.answered, today)
     if mapped != s.PROMISED:
         return extract.Outcome(mapped, note=f"disposition={result.disposition!r}")
     promise = extract.promise_from_text(result.promise_raw, today)

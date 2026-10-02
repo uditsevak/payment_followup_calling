@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Devanagari:wdth,wght@75..100,500..800&family=Mukta:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
 </head>
 <body class="{% block body_class %}{% endblock %}">
   {% if test_number %}
@@ -19,8 +19,10 @@
     <a class="wordmark" href="/"><span>Aura</span> collections</a>
     <nav aria-label="Main">
       <a href="/" {% if active == "queue" %}aria-current="page"{% endif %}>Call queue</a>
+      <a href="/calls" {% if active == "calls" %}aria-current="page"{% endif %}>Calls</a>
       <a href="/imports" {% if active == "imports" %}aria-current="page"{% endif %}>Uploads</a>
     </nav>
+    {% if balance %}<a class="balance{% if balance.low %} low{% endif %}" href="/billing" {% if active == "billing" %}aria-current="page"{% endif %}>Balance <strong>{{ balance.balance|money }}</strong></a>{% endif %}
     <form method="post" action="/logout" class="logout"><button class="linkish">Log out</button></form>
   </header>
   {% endblock %}
@@ -30,6 +32,6 @@
     {% block content %}{% endblock %}
   </main>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v={{ asset_v }}" defer></script>
 </body>
 </html>
