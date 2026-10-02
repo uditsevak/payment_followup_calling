@@ -1,19 +1,17 @@
-"""Start one queued call, and record its result when Sarvam's webhook arrives.
+"""Start one queued call, and record its result when it comes back from the relay.
 
 Plain functions over a db connection. worker.py (batches), dial.py and app.py call these.
 """
 from __future__ import annotations
-import os
 import re
 import uuid
 from datetime import date, datetime
-
-import requests
 
 import config
 import db
 import extract
 import history
+import relay_client
 import schedule as s
 import spoken
 import voice
@@ -56,12 +54,11 @@ def call_variables(conn, row: dict, test_mode: bool, now: datetime | None = None
     }
 
 
-def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
-             webhook_url: str | None = None) -> str:
-    """Dial a queued attempt; returns Sarvam's attempt_id.
+def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str) -> str:
+    """Dial a queued attempt through the relay; returns Sarvam's attempt_id.
 
     test_number: "" for a real call, otherwise every call goes to that number.
-    Raises on failure (the attempt is marked failed first).
+    Raises on failure (the attempt is marked skipped for a used-up balance, else failed).
     """
     rows = db.current_rows(conn, attempt["party_id"])
     if not rows:
@@ -76,16 +73,20 @@ def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
     req = voice.CallRequest(
         to_number=e164(number),
         variables=variables,
-        webhook_url=os.getenv("SARVAM_WEBHOOK_URL", "") if webhook_url is None else webhook_url,
-        # Sarvam echoes metadata back untouched; call_ref lets the webhook find this attempt
+        # Sarvam echoes metadata back untouched; call_ref lets the result find this attempt
         metadata={"call_ref": call_ref, "attempt": attempt["id"], "party_id": row["party_id"],
                   "test": bool(test_number)},
+        test_mode=bool(test_number),
     )
     db.mark_attempt(conn, attempt["id"], status="dialing", call_ref=call_ref, dialed_number=req.to_number,
                     test_mode=int(bool(test_number)), variables=variables,
                     dialed_at=datetime.now().isoformat(timespec="seconds"))
     try:
         attempt_id = provider.start_call(req)
+    except relay_client.BalanceUsedUp:
+        db.mark_attempt(conn, attempt["id"], status="skipped", skip_reason="balance_used_up",
+                        completed_at=datetime.now().isoformat(timespec="seconds"))
+        raise
     except Exception as e:
         db.mark_attempt(conn, attempt["id"], status="failed", error=str(e)[:2000],
                         completed_at=datetime.now().isoformat(timespec="seconds"))
@@ -94,8 +95,11 @@ def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str,
     return attempt_id
 
 
-def record_webhook(conn, payload: dict, now: datetime | None = None) -> dict | None:
-    """Store a finished call. None = not a call we placed. Safe against Sarvam's retries."""
+def record_webhook(conn, payload: dict, now: datetime | None = None, cost: float | None = None) -> dict | None:
+    """Store a finished call from Sarvam's webhook payload. None = not a call we placed.
+
+    cost is what the relay charged; safe to call twice with the same payload.
+    """
     now = now or datetime.now()
     result = voice.parse_sarvam_webhook(payload)
     att = db.find_attempt(conn, attempt_id=result.attempt_id,
@@ -113,7 +117,8 @@ def record_webhook(conn, payload: dict, now: datetime | None = None) -> dict | N
         outcome=oc.outcome, disposition=result.disposition,
         promise_date=oc.promise_date.isoformat() if oc.promise_date else None,
         summary=result.summary, transcript=transcript, call_status=result.status,
-        duration=result.duration, cost=db.call_cost(result.duration), raw_payload=payload,
+        duration=result.duration, cost=db.call_cost(result.duration) if cost is None else cost,
+        raw_payload=payload,
         completed_at=now.isoformat(timespec="seconds"))
     party = db.get_party(conn, att["party_id"])
     report = {"duplicate": not first_delivery, "attempt": att["id"], "party_id": att["party_id"],
@@ -151,27 +156,6 @@ def outcome_of(result: voice.CallResult, today: date) -> extract.Outcome:
         # "promise" with no parseable span: treat as no date
         return extract.Outcome(s.REACHED_NO_DATE, note=f"disposition={result.disposition!r}")
     return extract.Outcome(s.PROMISED, promise_date=promise, note=f"disposition={result.disposition!r}")
-
-
-def webhook_problem(url: str) -> str | None:
-    """Why a call's result would NOT reach the app, or None if the webhook is reachable.
-
-    The call still connects when this is wrong; only the result is lost. Check before dialling.
-    """
-    if not url:
-        return "SARVAM_WEBHOOK_URL is empty"
-    if "xxxx" in url:
-        return "SARVAM_WEBHOOK_URL is still the placeholder from .env.example"
-    if not url.endswith("/webhook/sarvam"):
-        return "SARVAM_WEBHOOK_URL must end with /webhook/sarvam"
-    health = url[: -len("/webhook/sarvam")] + "/health"
-    try:
-        r = requests.get(health, timeout=8, headers={"ngrok-skip-browser-warning": "true"})
-        if not (r.ok and "application/json" in r.headers.get("content-type", "") and r.json().get("ok")):
-            return f"{health} is not this app (HTTP {r.status_code}); is app.py running behind that ngrok URL?"
-    except requests.RequestException as e:
-        return f"cannot reach {health} ({e.__class__.__name__}); is ngrok running, and is that its current URL?"
-    return None
 
 
 def e164(phone: str) -> str:

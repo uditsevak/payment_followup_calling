@@ -7,6 +7,8 @@ and stops when the batch is cancelled. Nothing auto-resumes after an app restart
 """
 from __future__ import annotations
 import logging
+import shutil
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -14,6 +16,7 @@ from datetime import datetime
 import config
 import db
 import orchestrate
+import relay_client
 import schedule
 import voice
 
@@ -35,8 +38,19 @@ def start(batch_id: int, provider: voice.Provider) -> None:
         t.start()
 
 
+def _keep_awake() -> subprocess.Popen | None:
+    """On a Mac, stop idle sleep while a round runs (closing the lid still sleeps it)."""
+    if shutil.which("caffeinate"):
+        try:
+            return subprocess.Popen(["caffeinate", "-i"])
+        except OSError:
+            pass
+    return None
+
+
 def run(batch_id: int, provider: voice.Provider, sleep=time.sleep, clock=datetime.now) -> None:
     conn = db.connect()
+    awake = _keep_awake()
     try:
         while True:
             now = clock()
@@ -63,12 +77,10 @@ def run(batch_id: int, provider: voice.Provider, sleep=time.sleep, clock=datetim
             if reasons:
                 db.skip_attempt(conn, att["id"], ",".join(reasons), now)
                 continue
-            # prepaid: real calls stop once the balance is used up (test calls are never charged)
-            if not test_number and db.balance(conn)["balance"] <= 0:
-                db.skip_attempt(conn, att["id"], "balance_used_up", now)
-                continue
             try:
                 orchestrate.dispatch(conn, att, provider, test_number=test_number)
+            except relay_client.BalanceUsedUp:            # the relay refused: attempt marked skipped
+                log.info("batch %s: balance used up, attempt %s skipped", batch_id, att["id"])
             except Exception as e:                        # attempt already marked failed
                 log.warning("batch %s: attempt %s failed to dial: %s", batch_id, att["id"], e)
             sleep(DIAL_GAP_SECONDS)
@@ -77,3 +89,5 @@ def run(batch_id: int, provider: voice.Provider, sleep=time.sleep, clock=datetim
         db.finish_batch(conn, batch_id, "interrupted", clock())
     finally:
         conn.close()
+        if awake:
+            awake.terminate()

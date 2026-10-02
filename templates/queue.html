@@ -12,6 +12,19 @@
   <a class="btn" href="/imports">Upload this week's export</a>
 </section>
 
+{% if usb_reminder %}
+<section class="reminder" aria-label="Backup reminder">
+  <div>
+    <strong>Copy this week's backup to a USB drive.</strong>
+    A backup is saved on this Mac every day (latest {{ usb_reminder.last_backup|dt }}), but if the Mac is lost or breaks, only a copy somewhere else will save the records.
+  </div>
+  <div class="reminder-actions">
+    <form method="post" action="/backups/open"><button class="btn">Show backups folder</button></form>
+    <form method="post" action="/backups/copied"><button class="btn primary">I've copied it</button></form>
+  </div>
+</section>
+{% endif %}
+
 {% if not imports %}
 <section class="empty sheet">
   <h2>Start with this week's export</h2>

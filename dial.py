@@ -1,35 +1,33 @@
 """Debugging CLI: place ONE party's call to a number YOU choose, through the same code path
-as the dashboard. It is recorded as a test-mode call, so it never creates real promises or
-holds, and never counts against the party's cooldown or attempt cap.
+as the dashboard (the relay). It is recorded as a test-mode call, so it is never charged,
+never creates real promises or holds, and never counts against the party's cooldown or
+attempt cap. The relay only accepts test calls to numbers in its TEST_NUMBERS list.
 
     python3 dial.py --list                                  # parties in the current exports
-    python3 dial.py "PARTY NAME" --to +919999999999             # dry run: variables, payload, webhook check
-    python3 dial.py "PARTY NAME" --to +919999999999 --live      # dials --to
+    python3 dial.py "PARTY NAME" --to +919999999999         # dry run: variables + relay check
+    python3 dial.py "PARTY NAME" --to +919999999999 --live  # dials --to
 
+The result is collected by the running app (app.py) and appears on the party page.
 Real customer calls go through the dashboard, never this script.
 """
 from __future__ import annotations
 import argparse
 import json
-import os
 import sys
 from datetime import datetime
 
-from dotenv import load_dotenv
-
+import config
 import db
 import orchestrate
 import parse
+import relay_client
 import schedule
-import voice
-
-load_dotenv()
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("party", nargs="?", help="party name, or part of it")
-    ap.add_argument("--to", help="number to dial (your own)")
+    ap.add_argument("--to", help="number to dial (your own, registered on the relay)")
     ap.add_argument("--live", action="store_true", help="actually place the call")
     ap.add_argument("--list", action="store_true", help="list parties in the current exports")
     args = ap.parse_args()
@@ -58,43 +56,32 @@ def main() -> int:
     if not args.to:
         print("--to is required: dial.py only ever calls a number you choose.")
         return 1
+    to = orchestrate.e164(args.to)
 
     variables = orchestrate.call_variables(conn, row, test_mode=True, now=now)
-    print(f"party      : {row['display_name']}  (collectable Rs {parse.inr(row['collectable_amount'] or 0)},"
-          f" {row['overdue_bill_count']} overdue bills, oldest {row['oldest_days']} days, tone {row['tone']})")
+    print(f"party      : {row['display_name']}")
     if row["reasons"]:
         print(f"note       : the dashboard would not call this party: "
               f"{', '.join(schedule.label(x) for x in row['reasons'])}")
-    print(f"dialling   : {orchestrate.e164(args.to)}  (test mode)")
-    print(f"history    : {variables['call_history']}")
-
-    webhook_url = os.getenv("SARVAM_WEBHOOK_URL", "")
-    problem = orchestrate.webhook_problem(webhook_url)
-    print(f"webhook    : {'OK  ' + webhook_url if problem is None else '!! ' + problem}")
-
-    try:
-        provider = voice.SarvamProvider(voice.SarvamConfig.from_env())
-    except RuntimeError as e:
-        print(f"\n!! {e}\n   Fill .env (see .env.example) before a live call.")
-        return 1
-    preview = voice.CallRequest(to_number=orchestrate.e164(args.to), variables=variables,
-                                webhook_url=webhook_url,
-                                metadata={"call_ref": "(generated when dialling)", "test": True})
-    print("\n--- payload ---")
-    print(json.dumps(provider.payload(preview), indent=2, ensure_ascii=False))
+    print(f"dialling   : {to}  (test mode, not charged)")
+    problem = relay_client.problem(to)
+    print(f"relay      : {'OK  ' + config.RELAY_URL if problem is None else '!! ' + problem}")
+    print("\n--- variables sent to the agent ---")
+    print(json.dumps(variables, indent=2, ensure_ascii=False))
 
     if not args.live:
         print("\nDRY RUN - nothing dialled. Add --live to place the call.")
         return 0
     if problem:
-        print("\nAborting: the call would connect, but the result would never reach the app.")
+        print("\nAborting: fix the relay problem above first.")
         return 1
 
-    batch_id = db.create_batch(conn, [row["party_id"]], test_number=args.to, now=now, validate=False)
+    batch_id = db.create_batch(conn, [row["party_id"]], test_number=to, now=now, validate=False)
     attempt = db.next_queued(conn, batch_id)
-    attempt_id = orchestrate.dispatch(conn, attempt, provider, test_number=args.to)
+    attempt_id = orchestrate.dispatch(conn, attempt, relay_client.RelayProvider(), test_number=to)
     db.finish_batch(conn, batch_id, "done")
-    print(f"\nCALL PLACED. attempt_id={attempt_id}. The result appears on the party page when the call ends.")
+    print(f"\nCALL PLACED. attempt_id={attempt_id}. The running app collects the result; "
+          "it appears on the party page when the call ends.")
     return 0
 
 

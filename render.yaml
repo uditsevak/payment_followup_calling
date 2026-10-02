@@ -1,0 +1,46 @@
+# Render blueprint for the relay (relay/app.py).
+# In Render: New > Blueprint > choose this repository. Values marked `sync: false` are
+# secrets: Render asks for them once and they never go into git.
+services:
+  - type: web
+    name: aura-relay
+    runtime: python
+    region: singapore          # closest Render region to India
+    plan: starter              # always on: free instances sleep and can miss Sarvam's webhooks
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn relay.app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass   # deploy a push only after the GitHub checks pass
+    disk:                      # keeps the ledger and the inbox across deploys
+      name: relay-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.4
+      - key: RELAY_DB_PATH
+        value: /var/data/relay.db
+      - key: CLIENT_TOKEN
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: TEST_NUMBERS
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: SARVAM_ORG_ID
+        sync: false
+      - key: SARVAM_WORKSPACE_ID
+        sync: false
+      - key: SARVAM_APP_ID
+        sync: false
+      - key: SARVAM_APP_VERSION
+        sync: false
+      - key: SARVAM_CONNECTION_ID
+        sync: false
+      - key: SARVAM_AGENT_PHONE
+        sync: false
+      - key: SARVAM_AUTH_HEADER
+        value: X-API-Key

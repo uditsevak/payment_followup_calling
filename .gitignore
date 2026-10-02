@@ -27,3 +27,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 *.db-journal
+
+# the synthetic export used by checks.py: made-up parties, safe in git
+!tests/fixture_outstanding.csv

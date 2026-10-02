@@ -15,13 +15,14 @@ import os
 import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import config
 import parse
 import schedule
 import snapshot
 
-DB_PATH = os.getenv("DB_PATH", "aura.db")
+DB_PATH = os.getenv("DB_PATH") or str(config.DATA_DIR / "aura.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS imports (
@@ -121,7 +122,7 @@ CREATE TABLE IF NOT EXISTS call_attempts (
     transcript TEXT,                             -- [{role, en, indic}]
     call_status TEXT,
     duration REAL,
-    cost REAL,                                   -- rupees, fixed when the call ends
+    cost REAL,                                   -- rupees, as charged by the relay
     raw_payload TEXT,
     error TEXT,
     created_at TEXT NOT NULL,
@@ -130,11 +131,9 @@ CREATE TABLE IF NOT EXISTS call_attempts (
 );
 CREATE INDEX IF NOT EXISTS attempts_party ON call_attempts(party_id, id);
 CREATE INDEX IF NOT EXISTS attempts_status ON call_attempts(status);
-CREATE TABLE IF NOT EXISTS topups (
-    id INTEGER PRIMARY KEY,
-    amount REAL NOT NULL,                        -- rupees added; negative corrects a mistake
-    note TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS promises (
     id INTEGER PRIMARY KEY,
@@ -175,19 +174,75 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """Add columns introduced after a database was created (CREATE TABLE IF NOT EXISTS won't)."""
+# ---------------------------------------------------------------- upgrades
+# New tables need no step: SCHEMA creates them. A step is only for changing an existing table.
+# Append steps; never edit or reorder old ones. Each runs once per database, after a backup of
+# the database as it was, and must be safe to re-run (a crash can stop it half way).
+def _m1_call_cost(conn: sqlite3.Connection) -> None:
+    """Per-call cost. Calls made before billing existed are priced at today's rate."""
     if "cost" in {r["name"] for r in conn.execute("PRAGMA table_info(call_attempts)")}:
         return
     try:
-        with conn:
-            conn.execute("ALTER TABLE call_attempts ADD COLUMN cost REAL")
-            # calls made before billing existed are priced at today's rate
-            for r in conn.execute("SELECT id, duration FROM call_attempts WHERE status='completed'").fetchall():
-                conn.execute("UPDATE call_attempts SET cost=? WHERE id=?", (call_cost(r["duration"]), r["id"]))
+        conn.execute("ALTER TABLE call_attempts ADD COLUMN cost REAL")
     except sqlite3.OperationalError as e:
-        if "duplicate column" not in str(e):             # another connection migrated first
+        if "duplicate column" not in str(e):             # another connection got there first
             raise
+    for r in conn.execute("SELECT id, duration FROM call_attempts WHERE status='completed'").fetchall():
+        conn.execute("UPDATE call_attempts SET cost=? WHERE id=?", (call_cost(r["duration"]), r["id"]))
+
+
+MIGRATIONS = (_m1_call_cost,)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version >= len(MIGRATIONS):
+        return
+    if conn.execute("SELECT EXISTS(SELECT 1 FROM parties)").fetchone()[0]:
+        backup_now(conn, f"before-upgrade-v{version + 1}")
+    for number, step in enumerate(MIGRATIONS[version:], start=version + 1):
+        with conn:
+            step(conn)
+            conn.execute(f"PRAGMA user_version = {number}")
+
+
+# ---------------------------------------------------------------- backups
+def backup_now(conn: sqlite3.Connection, label: str = "daily") -> Path:
+    """A consistent copy of the whole database, safe while the app is running."""
+    config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    dest = config.BACKUP_DIR / f"aura-{datetime.now():%Y-%m-%d-%H%M%S}-{label}.db"
+    out = sqlite3.connect(dest)
+    try:
+        conn.backup(out)
+    finally:
+        out.close()
+    _prune_backups()
+    return dest
+
+
+def _prune_backups() -> None:
+    """Keep the newest BACKUPS_KEPT daily copies and the newest 5 pre-upgrade copies."""
+    files = sorted(config.BACKUP_DIR.glob("aura-*.db"), key=lambda f: f.stat().st_mtime, reverse=True)
+    daily = [f for f in files if f.name.endswith("-daily.db")]
+    upgrade = [f for f in files if "-before-upgrade-" in f.name]
+    for f in daily[config.BACKUPS_KEPT:] + upgrade[5:]:
+        f.unlink(missing_ok=True)
+
+
+def newest_backup_time() -> datetime | None:
+    files = list(config.BACKUP_DIR.glob("aura-*.db")) if config.BACKUP_DIR.exists() else []
+    return datetime.fromtimestamp(max(f.stat().st_mtime for f in files)) if files else None
+
+
+def get_setting(conn, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting(conn, key: str, value: str) -> None:
+    with conn:
+        conn.execute("INSERT INTO settings(key, value) VALUES (?,?)"
+                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
 
 def _ts(now: datetime | None = None) -> str:
@@ -680,6 +735,7 @@ def create_promise(conn, party_id: int, call_attempt_pk: int, promised_date: dat
 
 
 # ------------------------------------------------------------------ billing
+# The balance and top-ups live on the relay; these price calls for display and old records.
 def billed_minutes(duration: float | None) -> int:
     """Charged per STARTED minute, like Sarvam bills: 67 seconds = 2 minutes. No talk time, no charge."""
     return math.ceil(duration / 60) if duration and duration > 0 else 0
@@ -687,41 +743,6 @@ def billed_minutes(duration: float | None) -> int:
 
 def call_cost(duration: float | None) -> float:
     return round(billed_minutes(duration) * config.COST_PER_MINUTE, 2)
-
-
-def add_topup(conn, amount: float, note: str = "", now: datetime | None = None) -> None:
-    with conn:
-        conn.execute("INSERT INTO topups(amount, note, created_at) VALUES (?,?,?)",
-                     (round(amount, 2), note.strip(), _ts(now)))
-
-
-def list_topups(conn) -> list[dict]:
-    return _rows(conn.execute("SELECT * FROM topups ORDER BY id DESC"))
-
-
-def balance(conn) -> dict:
-    """Money added minus the cost of real calls. Test-mode calls are shown but never charged."""
-    added = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM topups").fetchone()[0]
-    spent, test_spent = conn.execute(
-        "SELECT COALESCE(SUM(CASE WHEN test_mode=0 THEN cost END), 0),"
-        " COALESCE(SUM(CASE WHEN test_mode=1 THEN cost END), 0) FROM call_attempts").fetchone()
-    left = round(added - spent, 2)
-    return {"added": added, "spent": spent, "test_spent": test_spent, "balance": left,
-            "low": left < config.LOW_BALANCE}
-
-
-def spending_by_month(conn) -> list[dict]:
-    """Real calls only, newest month first."""
-    months: dict[str, dict] = {}
-    for r in conn.execute("SELECT dialed_at, duration, cost FROM call_attempts"
-                          " WHERE test_mode=0 AND cost IS NOT NULL ORDER BY dialed_at DESC"):
-        key = r["dialed_at"][:7]
-        m = months.setdefault(key, {"label": datetime.strptime(key, "%Y-%m").strftime("%b %Y"),
-                                    "calls": 0, "minutes": 0, "cost": 0.0})
-        m["calls"] += 1
-        m["minutes"] += billed_minutes(r["duration"])
-        m["cost"] += r["cost"]
-    return list(months.values())
 
 
 def calls(conn, date_from: str = "", date_to: str = "", q: str = "", outcome: str = "",
