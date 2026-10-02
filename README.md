@@ -80,7 +80,41 @@ after an automatic backup.
 To run the relay locally: copy `relay/.env.example` to `relay/.env`, fill it in, then
 `uvicorn relay.app:app --port 8090`. Sarvam can't reach a local relay, so no call results arrive.
 
-## The Mac app
+## Installing on the owner's Mac (one-time, by you)
+
+In Terminal on his Mac (no administrator password needed):
+
+```bash
+curl -fsSL https://<relay>.onrender.com/install.sh | bash
+```
+
+It asks for the relay token (`CLIENT_TOKEN` on Render) and, optionally, a test number. Then it
+installs:
+- a private Python, with its download verified by checksum
+- the app
+- a background service that starts at login and restarts the app if it stops
+- **Aura Collections** in Applications; drag it to his Dock
+
+The dashboard is at `http://127.0.0.1:8765`, reachable from that Mac only.
+
+- **Data:** `~/Library/Application Support/Aura Collections`, which iCloud never syncs. That
+  folder holds the settings (`.env`), the database, uploads, backups and logs.
+- **Updates are automatic.** Every 15 minutes the Mac asks the relay for the current version. It
+  installs a new one only when no calls are running, verifies its checksum, and goes back to the
+  previous version if the new one doesn't start, never retrying it. Since Render deploys only
+  commits that passed `checks.py`, a `git push` reaches his Mac within about 15 minutes.
+- **Re-running the install command** is safe: it keeps the data and settings and repairs the rest.
+  It's also how the supervisor itself (`mac/launcher.py`) gets updated, which is deliberately
+  never automatic.
+- **To remove:** `bash "$HOME/Library/Application Support/Aura Collections/uninstall.sh"` keeps
+  the data; add `--delete-data` to remove everything.
+- **If something's wrong,** check `logs/launcher.log` (updates, restarts) and `logs/app.log`.
+
+**Only one copy of the app per relay token should place calls.** Each Mac collects only the
+results of calls it placed, so a development copy can run alongside the owner's without taking
+his results. But both draw on the same balance.
+
+## Running the app for development
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -90,8 +124,7 @@ python3 app.py              # then open http://127.0.0.1:8080
 ```
 
 There is no login. The app answers only on this Mac, and it refuses requests that other websites
-try to send through the browser. Data lives in `AURA_DATA_DIR`. In development that's this folder;
-the Mac install uses `~/Library/Application Support/Aura Collections`, which iCloud never syncs.
+try to send through the browser. In development the data lives in this folder (`aura.db`, `data/`).
 
 ## Test mode: start here
 

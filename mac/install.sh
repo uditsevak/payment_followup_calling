@@ -126,8 +126,8 @@ fi
 
 # ---- the app icon -----------------------------------------------------------------------
 APPS="${AURA_APPS_DIR:-/Applications}"
-[ -w "$APPS" ] || APPS="$HOME/Applications"
-mkdir -p "$APPS"
+mkdir -p "$APPS" 2> /dev/null || true
+[ -w "$APPS" ] || { APPS="$HOME/Applications"; mkdir -p "$APPS"; }   # /Applications not writable
 BUNDLE="$APPS/Aura Collections.app"
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS"
