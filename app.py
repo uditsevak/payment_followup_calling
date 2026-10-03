@@ -1,25 +1,26 @@
-"""Aura collections dashboard + Sarvam webhook, in one FastAPI app.
+"""Aura collections: the dashboard that runs on the owner's Mac.
 
-Run:     python3 app.py          (http://127.0.0.1:8080, the port ngrok forwards to)
-Expose:  ngrok http 8080  ->  SARVAM_WEBHOOK_URL=https://<ngrok-url>/webhook/sarvam
+Run:  python3 app.py     ->  http://127.0.0.1:8080, reachable from this Mac only
 
-The ngrok URL is public, so everything except /webhook/sarvam and /health requires the
-DASHBOARD_PASSWORD login.
+All data stays on this Mac (config.DATA_DIR). Calls go out, and their results come back,
+through the relay on Render (relay_client.py); the relay holds the Sarvam key and the balance.
+There is no login: nothing outside this Mac can reach the app, and the local_only guard
+blocks websites from reaching it through the browser.
 """
 from __future__ import annotations
 import asyncio
-import hmac
 import json
 import logging
 import os
 import re
 import secrets
-import time
+import subprocess
+import sys
 from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -33,9 +34,9 @@ import config
 import db
 import orchestrate
 import parse
+import relay_client
 import schedule
 import snapshot
-import voice
 import worker
 
 load_dotenv()
@@ -43,11 +44,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)
 log = logging.getLogger("app")
 
 BASE = Path(__file__).parent
-HOOKS = BASE / "data" / "webhooks"
-UPLOADS = BASE / "data" / "uploads"
+# the Mac installer writes VERSION next to the code it unpacks; a checkout is "dev"
+APP_VERSION = (BASE / "VERSION").read_text().strip() if (BASE / "VERSION").exists() else "dev"
+UPLOADS = config.UPLOADS_DIR
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-MAX_WEBHOOK_BYTES = 1024 * 1024
-PUBLIC_PREFIXES = ("/login", "/webhook/sarvam", "/health", "/static/")
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+COLLECT_BUSY_SECONDS = 5          # how often results are fetched while a call is ringing
+COLLECT_IDLE_SECONDS = 30
 
 OUTCOME_LABELS = {
     schedule.PROMISED: "Promised to pay",
@@ -102,24 +105,107 @@ async def _sweep_stale_calls() -> None:
             log.exception("stale-call sweep failed")
 
 
+def collect_results_once() -> int:
+    """Store finished calls waiting on the relay, then tell the relay to delete its copies.
+
+    Only calls placed from this Mac are asked for, so another copy of the app can't take them.
+    """
+    conn = db.connect()
+    try:
+        waiting = db.awaiting_results(conn)
+    finally:
+        conn.close()
+    items = relay_client.fetch_results(waiting)
+    stored = []
+    conn = db.connect()
+    try:
+        for item in items:
+            try:
+                report = orchestrate.record_webhook(conn, item["payload"], cost=item.get("cost"))
+            except Exception:
+                log.exception("couldn't store call result %s; will retry", item["id"])
+                continue
+            stored.append(item["id"])
+            if report is None:
+                log.warning("result %s is not a call this app placed; discarded", item["id"])
+            elif not report["duplicate"]:
+                log.info("call result: %s -> %s%s%s", report["party"], report["outcome"],
+                         "  ALERT" if report["alert"] else "", "  (test)" if report["test_mode"] else "")
+    finally:
+        conn.close()
+    relay_client.ack(stored)
+    if stored:
+        relay_client.forget_balance()
+    return len(stored)
+
+
+def _calls_ringing() -> bool:
+    conn = db.connect()
+    try:
+        return db.count_dialing(conn) > 0
+    finally:
+        conn.close()
+
+
+async def _collect_results() -> None:
+    """Results of finished calls wait on the relay, even while this Mac is off, until collected here."""
+    warned = False
+    while True:
+        try:
+            if relay_client.configured():
+                await run_in_threadpool(collect_results_once)
+                warned = False
+        except relay_client.RelayError as e:
+            if not warned:
+                log.warning("can't collect call results right now: %s", e)
+                warned = True
+        except Exception:
+            log.exception("collecting call results failed")
+        busy = await run_in_threadpool(_calls_ringing)
+        await asyncio.sleep(COLLECT_BUSY_SECONDS if busy else COLLECT_IDLE_SECONDS)
+
+
+def _backup_if_due() -> None:
+    last = db.newest_backup_time()
+    if last and datetime.now() - last < timedelta(hours=24):
+        return
+    conn = db.connect()
+    try:
+        if conn.execute("SELECT EXISTS(SELECT 1 FROM parties)").fetchone()[0]:
+            log.info("daily backup saved: %s", db.backup_now(conn, "daily").name)
+    finally:
+        conn.close()
+
+
+async def _daily_backups() -> None:
+    while True:
+        try:
+            await run_in_threadpool(_backup_if_due)
+        except Exception:
+            log.exception("daily backup failed")
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    HOOKS.mkdir(parents=True, exist_ok=True)
     UPLOADS.mkdir(parents=True, exist_ok=True)
-    conn = db.connect()
+    config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    conn = db.connect()                                      # applies any pending upgrade, backup first
     try:
         if n := db.interrupt_unfinished(conn):
             log.warning("%d batch(es) left running by a previous run were marked interrupted", n)
         db.expire_stale_dialing(conn)
     finally:
         conn.close()
-    sweeper = asyncio.create_task(_sweep_stale_calls())
-    if not os.getenv("DASHBOARD_PASSWORD"):
-        log.warning("DASHBOARD_PASSWORD is not set: nobody can log in")
+    tasks = [asyncio.create_task(t()) for t in (_sweep_stale_calls, _collect_results, _daily_backups)]
+    if not relay_client.configured():
+        log.warning("RELAY_URL / RELAY_TOKEN not set: calls can't be placed or collected")
     if config.TEST_DIAL_NUMBER:
         log.warning("TEST MODE: every call dials %s", config.TEST_DIAL_NUMBER)
+    log.info("data folder: %s", config.DATA_DIR)
     yield
-    sweeper.cancel()
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(title="Aura collections", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -127,24 +213,25 @@ app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 templates = Jinja2Templates(directory=str(BASE / "templates"))
 
 
-# --------------------------------------------------------------------- auth
+# -------------------------------------------------------------- local only
 @app.middleware("http")
-async def require_login(request: Request, call_next):
-    path = request.url.path
-    if path.startswith(PUBLIC_PREFIXES) or request.session.get("user"):
-        return await call_next(request)
-    if request.method != "GET" or path.endswith(".json"):
-        return JSONResponse({"error": "login required"}, status_code=401)
-    return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
+async def local_only(request: Request, call_next):
+    """No login, so two browser tricks are blocked. A website pointing its own domain name at
+    127.0.0.1 is refused by the Host check; a website submitting a form to this app in the
+    background is refused by the Origin check on anything that changes data."""
+    host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+    if host not in LOCAL_HOSTS:
+        return JSONResponse({"error": "this app only answers on this Mac"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin") or request.headers.get("referer")
+        if origin and urlsplit(origin).hostname not in LOCAL_HOSTS:
+            return JSONResponse({"error": "cross-site request refused"}, status_code=403)
+    return await call_next(request)
 
 
-# added after require_login so it wraps it: the session is loaded before the login check
-app.add_middleware(SessionMiddleware, secret_key=os.getenv("SESSION_SECRET") or secrets.token_hex(32),
-                   session_cookie="aura_session", max_age=12 * 3600, same_site="lax")
-
-
-def _safe_next(target: str | None) -> str:
-    return target if target and target.startswith("/") and not target.startswith("//") else "/"
+# only carries one-off messages ("Flags saved.") between pages
+app.add_middleware(SessionMiddleware, secret_key=secrets.token_hex(32),
+                   session_cookie="aura_session", same_site="strict")
 
 
 # ----------------------------------------------------------------- rendering
@@ -210,7 +297,8 @@ templates.env.filters.update(
     bucket=lambda v: BUCKET_LABELS.get(v, v),
     pretty=lambda v: json.dumps(v, indent=2, ensure_ascii=False, default=str),
 )
-templates.env.globals.update(test_number=config.TEST_DIAL_NUMBER, config=config, OUTCOME_LABELS=OUTCOME_LABELS,
+templates.env.globals.update(test_number=config.TEST_DIAL_NUMBER, config=config, app_version=APP_VERSION,
+                             OUTCOME_LABELS=OUTCOME_LABELS,
                              STAMP_LABELS=STAMP_LABELS, RED_OUTCOMES=RED_OUTCOMES,
                              bucket_of=lambda days: snapshot.bucket_for(days)[0])
 # ?v= on static links changes whenever the files do, so browsers never keep a stale stylesheet
@@ -220,12 +308,8 @@ templates.env.globals["asset_v"] = str(int(max((BASE / "static" / f).stat().st_m
 
 def render(request: Request, name: str, status_code: int = 200, **ctx) -> HTMLResponse:
     ctx["flash"] = request.session.pop("flash", None)
-    if request.session.get("user") and "balance" not in ctx:      # the counter in the top bar
-        conn = db.connect()
-        try:
-            ctx["balance"] = db.balance(conn)
-        finally:
-            conn.close()
+    if "balance" not in ctx:                       # the counter in the top bar; None = relay unreachable
+        ctx["balance"] = relay_client.balance()
     return templates.TemplateResponse(request, name, ctx, status_code=status_code)
 
 
@@ -239,31 +323,6 @@ def back(path: str) -> RedirectResponse:
 
 def not_found(request: Request, what: str) -> HTMLResponse:
     return render(request, "not_found.html", status_code=404, what=what)
-
-
-# --------------------------------------------------------------------- login
-@app.get("/login", response_class=HTMLResponse)
-def login_page(request: Request, next: str = "/"):
-    return render(request, "login.html", next=_safe_next(next), error=None,
-                  configured=bool(os.getenv("DASHBOARD_PASSWORD")))
-
-
-@app.post("/login")
-def login(request: Request, password: str = Form(""), next: str = Form("/")):
-    expected = os.getenv("DASHBOARD_PASSWORD", "")
-    if expected and hmac.compare_digest(password.encode(), expected.encode()):
-        request.session["user"] = "staff"
-        return back(_safe_next(next))
-    time.sleep(1)                                              # slow down guessing on a public URL
-    error = "Wrong password." if expected else "DASHBOARD_PASSWORD is not set in .env."
-    return render(request, "login.html", status_code=401, next=_safe_next(next), error=error,
-                  configured=bool(expected))
-
-
-@app.post("/logout")
-def logout(request: Request):
-    request.session.clear()
-    return back("/login")
 
 
 # --------------------------------------------------------------------- queue
@@ -292,25 +351,24 @@ def queue_page(request: Request):
                       batches=db.list_batches(conn, 5),
                       aging=[(b, sum(r["collectable_amount"] or 0 for r in rows if r["bucket"] == b))
                              for b in ("1_30", "31_90", "91_365", "365_plus")],
-                      hours_open=schedule.within_calling_hours())
+                      hours_open=schedule.within_calling_hours(),
+                      usb_reminder=_usb_reminder(conn))
     finally:
         conn.close()
 
 
 # ------------------------------------------------------------------- batches
-def _balance_left() -> float:
-    conn = db.connect()
-    try:
-        return db.balance(conn)["balance"]
-    finally:
-        conn.close()
-
-
-def _sarvam_problem() -> str | None:
-    try:
-        voice.SarvamConfig.from_env()
-    except RuntimeError as e:
-        return str(e)
+def _calling_problem() -> str | None:
+    """Why a calling round can't start right now, in words for staff."""
+    test_number = orchestrate.e164(config.TEST_DIAL_NUMBER) if config.TEST_DIAL_NUMBER else ""
+    if problem := relay_client.problem(test_number):
+        return f"Calls can't start: {problem}."
+    if not config.TEST_DIAL_NUMBER:
+        b = relay_client.balance(max_age=0)
+        if b is None:
+            return "Calls can't start: the balance couldn't be checked."
+        if b["balance"] <= 0:
+            return "The balance is used up. Ask for a top-up before calling."
     return None
 
 
@@ -331,12 +389,8 @@ def confirm_batch(request: Request, party_ids: list[int] = Form(default=[])):
     blocked = [r for r in chosen if not r["callable"]]
     if blocked:
         problems.append("Some selected parties can no longer be called. Go back and reselect.")
-    if not config.TEST_DIAL_NUMBER and _balance_left() <= 0:
-        problems.append("The balance is used up. Add money before calling.")
-    if sarvam := _sarvam_problem():
-        problems.append(f"Sarvam is not configured: {sarvam}")
-    elif not problems and (hook := orchestrate.webhook_problem(os.getenv("SARVAM_WEBHOOK_URL", ""))):
-        problems.append(f"Call results can't reach the dashboard: {hook}")
+    if not problems and (problem := _calling_problem()):
+        problems.append(problem)
     return render(request, "confirm_batch.html", active="queue", chosen=chosen, blocked=blocked,
                   problems=problems, total=sum(r["collectable_amount"] or 0 for r in chosen),
                   cost=len(chosen) * config.EST_MINUTES_PER_CALL * config.COST_PER_MINUTE,
@@ -344,16 +398,8 @@ def confirm_batch(request: Request, party_ids: list[int] = Form(default=[])):
 
 
 def _start_batch(request: Request, party_ids: list[int], back_to: str) -> RedirectResponse:
-    try:
-        provider = voice.SarvamProvider(voice.SarvamConfig.from_env())
-    except RuntimeError as e:
-        flash(request, f"Not started. Sarvam is not configured: {e}", "error")
-        return back(back_to)
-    if problem := orchestrate.webhook_problem(os.getenv("SARVAM_WEBHOOK_URL", "")):
-        flash(request, f"Not started. Call results can't reach the dashboard: {problem}", "error")
-        return back(back_to)
-    if not config.TEST_DIAL_NUMBER and _balance_left() <= 0:
-        flash(request, "Not started. The balance is used up; add money before calling.", "error")
+    if problem := _calling_problem():
+        flash(request, f"Not started. {problem}", "error")
         return back(back_to)
     conn = db.connect()
     try:
@@ -363,7 +409,7 @@ def _start_batch(request: Request, party_ids: list[int], back_to: str) -> Redire
         return back(back_to)
     finally:
         conn.close()
-    worker.start(batch_id, provider)
+    worker.start(batch_id, relay_client.RelayProvider())
     return back(f"/batches/{batch_id}")
 
 
@@ -616,55 +662,57 @@ def calls_page(request: Request, date_from: str = "", date_to: str = "", q: str 
 
 @app.get("/billing", response_class=HTMLResponse)
 def billing_page(request: Request):
+    info = relay_client.billing()
+    if info is not None:
+        info["low"] = info["balance"] < config.LOW_BALANCE
+    # the top bar must agree with the page: offline here means offline there too
+    return render(request, "billing.html", active="billing", billing=info, balance=info)
+
+
+# ------------------------------------------------------------------- backups
+def _usb_reminder(conn) -> dict | None:
+    """Backups sit on this Mac's own disk; once a week, ask for a copy on a USB drive."""
+    last = db.newest_backup_time()
+    if last is None:
+        return None
+    copied = db.get_setting(conn, "usb_copied_at")
+    if copied and datetime.now() - datetime.fromisoformat(copied) < timedelta(days=config.USB_REMINDER_DAYS):
+        return None
+    return {"last_backup": last.isoformat(timespec="minutes"), "copied": copied}
+
+
+@app.post("/backups/open")
+def open_backups(request: Request):
+    config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", str(config.BACKUP_DIR)])       # shows the folder in Finder
+    else:
+        flash(request, f"Backups are in {config.BACKUP_DIR}", "info")
+    return back("/")
+
+
+@app.post("/backups/copied")
+def backups_copied(request: Request):
     conn = db.connect()
     try:
-        topups, months = db.list_topups(conn), db.spending_by_month(conn)
+        db.set_setting(conn, "usb_copied_at", datetime.now().isoformat(timespec="seconds"))
     finally:
         conn.close()
-    return render(request, "billing.html", active="billing", topups=topups, months=months)
+    flash(request, f"Noted. The next reminder is in {config.USB_REMINDER_DAYS} days.", "ok")
+    return back("/")
 
 
-# ------------------------------------------------------------------- webhook
-@app.post("/webhook/sarvam")
-async def sarvam_webhook(request: Request):
-    if int(request.headers.get("content-length") or 0) > MAX_WEBHOOK_BYTES:
-        return JSONResponse({"ok": False, "error": "payload too large"}, status_code=413)
-    try:
-        payload = await request.json()
-    except ValueError:
-        return JSONResponse({"ok": False, "error": "invalid JSON"}, status_code=400)
-    if not isinstance(payload, dict):
-        return JSONResponse({"ok": False, "error": "expected a JSON object"}, status_code=400)
-
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    (HOOKS / f"{stamp}.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False))
-
-    def record():
-        conn = db.connect()
-        try:
-            return orchestrate.record_webhook(conn, payload)
-        finally:
-            conn.close()
-
-    report = await run_in_threadpool(record)
-    if report is None:
-        log.warning("webhook %s did not match any call we placed (attempt_id=%r)", stamp, payload.get("attempt_id"))
-        return {"ok": True, "matched": False}
-    log.info("webhook: %s -> %s%s%s%s", report["party"], report["outcome"],
-             "  ALERT" if report["alert"] else "", "  (test)" if report["test_mode"] else "",
-             "  (duplicate ignored)" if report["duplicate"] else "")
-    return {"ok": True, "matched": True, "duplicate": report["duplicate"], "outcome": report["outcome"]}
-
-
+# ------------------------------------------------------------------- health
 @app.get("/health")
 def health():
-    return {"ok": True}
-
-
-@app.get("/webhooks/latest")
-def latest_webhook():
-    files = sorted(HOOKS.glob("*.json"))
-    return json.loads(files[-1].read_text()) if files else {"error": "none captured yet"}
+    """Also tells the Mac's updater whether a restart is safe: not while calls are queued or ringing."""
+    conn = db.connect()
+    try:
+        busy = db.count_dialing(conn) > 0 or bool(
+            conn.execute("SELECT 1 FROM batches WHERE status='running' LIMIT 1").fetchone())
+    finally:
+        conn.close()
+    return {"ok": True, "version": APP_VERSION, "busy": busy}
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@
       <a href="/calls" {% if active == "calls" %}aria-current="page"{% endif %}>Calls</a>
       <a href="/imports" {% if active == "imports" %}aria-current="page"{% endif %}>Uploads</a>
     </nav>
-    {% if balance %}<a class="balance{% if balance.low %} low{% endif %}" href="/billing" {% if active == "billing" %}aria-current="page"{% endif %}>Balance <strong>{{ balance.balance|money }}</strong></a>{% endif %}
-    <form method="post" action="/logout" class="logout"><button class="linkish">Log out</button></form>
+    {% if balance %}<a class="balance{% if balance.low %} low{% endif %}" href="/billing" {% if active == "billing" %}aria-current="page"{% endif %}>Balance <strong>{{ balance.balance|money }}</strong></a>
+    {% else %}<a class="balance offline" href="/billing" title="The balance comes from the internet; check the connection">Balance offline</a>{% endif %}
   </header>
   {% endblock %}
 
@@ -31,6 +31,7 @@
     {% if flash %}<div class="flash {{ flash.kind }}" role="status">{{ flash.message }}</div>{% endif %}
     {% block content %}{% endblock %}
   </main>
+  <footer class="appfoot">Aura collections · version {{ app_version }}</footer>
 
   <script src="/static/app.js?v={{ asset_v }}" defer></script>
 </body>

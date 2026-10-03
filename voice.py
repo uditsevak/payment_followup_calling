@@ -1,10 +1,9 @@
-"""The telephony seam. The backend only ever calls Provider.start_call(...).
+"""Sarvam: placing a call, and reading the end-of-call webhook.
 
 Sarvam's outbound API is ASYNCHRONOUS: starting a call returns an `attempt_id`
-and the transcript arrives later on our webhook. So the flow is deliberately
-split — `start_call` dials, and app.py's webhook feeds the result back in.
-
-Swap providers by adding one class here; nothing else in the codebase changes.
+and the transcript arrives later on a webhook. Only the relay (relay/app.py)
+talks to Sarvam and holds the API key; the laptop app reaches Sarvam through
+the relay (relay_client.py) and parses the webhook payloads the relay hands over.
 """
 from __future__ import annotations
 import os
@@ -20,6 +19,7 @@ class CallRequest:
     variables: dict                 # orchestrate.call_variables() -> Sarvam agent_variables
     webhook_url: str = ""
     metadata: dict = field(default_factory=dict)   # echoed back on the webhook
+    test_mode: bool = False         # test calls ring our own number and are never charged
 
 
 @dataclass
@@ -109,6 +109,7 @@ class SarvamConfig:
             agent_phone_number=os.environ["SARVAM_AGENT_PHONE"],
             app_version=int(os.getenv("SARVAM_APP_VERSION", "1")),
             auth_header=os.getenv("SARVAM_AUTH_HEADER", "X-API-Key"),
+            base=os.getenv("SARVAM_BASE_URL", "https://apps.sarvam.ai").rstrip("/"),
         )
 
 
