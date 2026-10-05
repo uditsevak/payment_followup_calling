@@ -47,6 +47,7 @@ REASON_LABELS = {
     "cancelled": "Batch cancelled",
     "app restarted": "App restarted before this call",
     "balance_used_up": "Balance used up: add money to continue",
+    "balance_unknown": "Balance couldn't be checked (internet, or the top-ups setting on Render)",
 }
 
 

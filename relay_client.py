@@ -1,8 +1,8 @@
 """The Mac app's only link to the internet: the relay on Render (relay/app.py).
 
-The relay holds the Sarvam key and the balance. Through it the app places calls,
-collects finished-call results, and reads the balance. Configured by RELAY_URL and
-RELAY_TOKEN in .env.
+The relay holds the Sarvam key and the top-ups. Through it the app places calls, collects
+finished-call results, and reads the top-ups; the balance is worked out here. Configured by
+RELAY_URL and RELAY_TOKEN in .env.
 """
 from __future__ import annotations
 import threading
@@ -11,6 +11,7 @@ import time
 import requests
 
 import config
+import db
 import voice
 
 TIMEOUT = 20
@@ -19,10 +20,6 @@ BALANCE_TTL_SECONDS = 30
 
 class RelayError(RuntimeError):
     """The relay couldn't be reached or refused the request. The message is shown to staff."""
-
-
-class BalanceUsedUp(RelayError):
-    pass
 
 
 def configured() -> bool:
@@ -55,8 +52,6 @@ class RelayProvider:
     def start_call(self, req: voice.CallRequest) -> str:
         r = _call("POST", "/v1/calls", json={"to_number": req.to_number, "variables": req.variables,
                                               "metadata": req.metadata, "test_mode": req.test_mode})
-        if r.status_code == 402:
-            raise BalanceUsedUp("balance used up")
         if not r.ok:
             raise RelayError(f"call not started: {_message(r)}")
         return r.json()["attempt_id"]
@@ -81,38 +76,44 @@ def problem(test_number: str = "") -> str | None:
 
 
 # ---------------------------------------------------------------- balance
+# Render's free plan wipes the relay's files on every restart, so the money lives where it
+# survives: the top-ups are a setting on Render (TOPUPS), and each call's cost is kept here.
 _cache: dict = {"at": 0.0, "value": None}
 _lock = threading.Lock()
 
 
-def balance(max_age: float = BALANCE_TTL_SECONDS) -> dict | None:
-    """The balance from the relay, cached briefly. None if the relay can't be reached."""
+def billing(max_age: float = BALANCE_TTL_SECONDS) -> dict | None:
+    """{topups: [{date, amount}], problem, cost_per_minute} from the relay, cached briefly.
+
+    None if the relay can't be reached. problem is set when TOPUPS has a mistake.
+    """
     with _lock:
         if _cache["value"] is not None and time.monotonic() - _cache["at"] < max_age:
             return _cache["value"]
     try:
-        r = _call("GET", "/v1/balance")
+        r = _call("GET", "/v1/billing")
         value = r.json() if r.ok else None
     except (RelayError, ValueError):
         value = None
-    if value is not None:
-        value["low"] = value["balance"] < config.LOW_BALANCE
     with _lock:
         _cache.update(at=time.monotonic(), value=value)
     return value
 
 
-def forget_balance() -> None:
-    with _lock:
-        _cache.update(at=0.0, value=None)
-
-
-def billing() -> dict | None:
-    try:
-        r = _call("GET", "/v1/billing")
-        return r.json() if r.ok else None
-    except (RelayError, ValueError):
+def balance(max_age: float = BALANCE_TTL_SECONDS) -> dict | None:
+    """Top-ups minus the cost of the real calls recorded on this Mac. None when the top-ups can't be read."""
+    info = billing(max_age)
+    if info is None or info.get("problem"):
         return None
+    conn = db.connect()
+    try:
+        spent, test_spent = db.spent(conn)
+    finally:
+        conn.close()
+    added = round(sum(t["amount"] for t in info["topups"]), 2)
+    left = round(added - spent, 2)
+    return {"balance": left, "added": added, "spent": spent, "test_spent": test_spent,
+            "cost_per_minute": info["cost_per_minute"], "low": left < config.LOW_BALANCE}
 
 
 # ---------------------------------------------------------------- results

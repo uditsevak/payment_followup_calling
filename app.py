@@ -3,7 +3,8 @@
 Run:  python3 app.py     ->  http://127.0.0.1:8080, reachable from this Mac only
 
 All data stays on this Mac (config.DATA_DIR). Calls go out, and their results come back,
-through the relay on Render (relay_client.py); the relay holds the Sarvam key and the balance.
+through the relay on Render (relay_client.py), which holds the Sarvam key and the top-ups;
+the cost of each call is kept here, so the balance is worked out here too.
 There is no login: nothing outside this Mac can reach the app, and the local_only guard
 blocks websites from reaching it through the browser.
 """
@@ -134,8 +135,6 @@ def collect_results_once() -> int:
     finally:
         conn.close()
     relay_client.ack(stored)
-    if stored:
-        relay_client.forget_balance()
     return len(stored)
 
 
@@ -366,6 +365,9 @@ def _calling_problem() -> str | None:
     if not config.TEST_DIAL_NUMBER:
         b = relay_client.balance(max_age=0)
         if b is None:
+            info = relay_client.billing()                     # fetched just now
+            if info and info.get("problem"):
+                return f"Calls can't start: the top-ups setting (TOPUPS) on Render has a mistake: {info['problem']}"
             return "Calls can't start: the balance couldn't be checked."
         if b["balance"] <= 0:
             return "The balance is used up. Ask for a top-up before calling."
@@ -662,11 +664,15 @@ def calls_page(request: Request, date_from: str = "", date_to: str = "", q: str 
 
 @app.get("/billing", response_class=HTMLResponse)
 def billing_page(request: Request):
-    info = relay_client.billing()
-    if info is not None:
-        info["low"] = info["balance"] < config.LOW_BALANCE
-    # the top bar must agree with the page: offline here means offline there too
-    return render(request, "billing.html", active="billing", billing=info, balance=info)
+    info = relay_client.billing(max_age=0)
+    conn = db.connect()
+    try:
+        months = db.spend_by_month(conn)
+    finally:
+        conn.close()
+    # balance() reuses the top-ups just fetched, so the top bar agrees with the page
+    return render(request, "billing.html", active="billing", billing=info, balance=relay_client.balance(),
+                  months=months)
 
 
 # ------------------------------------------------------------------- backups

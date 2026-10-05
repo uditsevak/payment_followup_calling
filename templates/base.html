@@ -23,7 +23,7 @@
       <a href="/imports" {% if active == "imports" %}aria-current="page"{% endif %}>Uploads</a>
     </nav>
     {% if balance %}<a class="balance{% if balance.low %} low{% endif %}" href="/billing" {% if active == "billing" %}aria-current="page"{% endif %}>Balance <strong>{{ balance.balance|money }}</strong></a>
-    {% else %}<a class="balance offline" href="/billing" title="The balance comes from the internet; check the connection">Balance offline</a>{% endif %}
+    {% else %}<a class="balance offline" href="/billing" title="The top-ups come from the internet; check the connection">Balance offline</a>{% endif %}
   </header>
   {% endblock %}
 

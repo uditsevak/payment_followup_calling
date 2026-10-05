@@ -743,7 +743,7 @@ def create_promise(conn, party_id: int, call_attempt_pk: int, promised_date: dat
 
 
 # ------------------------------------------------------------------ billing
-# The balance and top-ups live on the relay; these price calls for display and old records.
+# The top-ups come from the relay (relay_client.balance); the cost of each call is kept here.
 def billed_minutes(duration: float | None) -> int:
     """Charged per STARTED minute, like Sarvam bills: 67 seconds = 2 minutes. No talk time, no charge."""
     return math.ceil(duration / 60) if duration and duration > 0 else 0
@@ -751,6 +751,27 @@ def billed_minutes(duration: float | None) -> int:
 
 def call_cost(duration: float | None) -> float:
     return round(billed_minutes(duration) * config.COST_PER_MINUTE, 2)
+
+
+def spent(conn) -> tuple[float, float]:
+    """(real, test) rupees spent on calls recorded here. Only real calls use up the balance."""
+    real, test = conn.execute("SELECT COALESCE(SUM(CASE WHEN test_mode=0 THEN cost END), 0),"
+                              " COALESCE(SUM(CASE WHEN test_mode=1 THEN cost END), 0) FROM call_attempts").fetchone()
+    return round(real, 2), round(test, 2)
+
+
+def spend_by_month(conn) -> list[dict]:
+    """Real calls per month, newest first: [{label, calls, minutes, cost}]."""
+    months: dict[str, dict] = {}
+    for dialed_at, duration, cost in conn.execute(
+            "SELECT dialed_at, duration, cost FROM call_attempts"
+            " WHERE test_mode=0 AND cost IS NOT NULL AND dialed_at IS NOT NULL ORDER BY dialed_at DESC"):
+        m = months.setdefault(dialed_at[:7], {"label": datetime.strptime(dialed_at[:7], "%Y-%m").strftime("%b %Y"),
+                                              "calls": 0, "minutes": 0, "cost": 0.0})
+        m["calls"] += 1
+        m["minutes"] += billed_minutes(duration)
+        m["cost"] = round(m["cost"] + cost, 2)
+    return list(months.values())
 
 
 def calls(conn, date_from: str = "", date_to: str = "", q: str = "", outcome: str = "",

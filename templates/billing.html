@@ -9,7 +9,9 @@
 </section>
 
 {% if not billing %}
-<div class="flash error">The balance couldn't be loaded. It is kept online, so check the internet connection and reload this page.</div>
+<div class="flash error">The top-ups couldn't be loaded from the internet, so the balance is unknown and calls can't start. Check the internet connection and reload this page.</div>
+{% elif billing.problem %}
+<div class="flash error">The top-ups setting on Render has a mistake, so calls can't start until it's fixed: {{ billing.problem }}</div>
 {% else %}
 {% if balance.balance <= 0 %}
 <div class="flash error">The balance is used up, so no new calls can start. Ask for a top-up to continue.</div>
@@ -29,10 +31,10 @@
     <h2>Money added</h2>
     {% if billing.topups %}
     <table class="mini">
-      <thead><tr><th>Date</th><th class="num">Amount</th><th>Note</th></tr></thead>
+      <thead><tr><th>Date</th><th class="num">Amount</th></tr></thead>
       <tbody>
         {% for t in billing.topups %}
-        <tr><td>{{ t.created_at|dt }}</td><td class="num">{{ t.amount|money }}</td><td class="muted">{{ t.note }}</td></tr>
+        <tr><td>{{ t.date|d }}</td><td class="num">{{ t.amount|money }}</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -42,11 +44,11 @@
   </div>
   <div class="sheet">
     <h2>Spent by month</h2>
-    {% if billing.months %}
+    {% if months %}
     <table class="mini">
       <thead><tr><th>Month</th><th class="num">Calls</th><th class="num">Minutes</th><th class="num">Cost</th></tr></thead>
       <tbody>
-        {% for m in billing.months %}
+        {% for m in months %}
         <tr><td>{{ m.label }}</td><td class="num">{{ m.calls }}</td><td class="num">{{ m.minutes }}</td><td class="num">{{ m.cost|money }}</td></tr>
         {% endfor %}
       </tbody>

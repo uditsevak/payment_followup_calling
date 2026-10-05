@@ -10,7 +10,6 @@ in git. The end-to-end part runs a fake Sarvam, the real relay and the real Mac 
 machine; nothing is dialled and nothing leaves the machine.
 """
 from __future__ import annotations
-import base64
 import hashlib
 import importlib.util
 import io
@@ -26,7 +25,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -125,6 +124,17 @@ def database() -> None:
     check("diff: ALPHA cleared, Rs 55,000 less outstanding",
           [x["name"] for x in s2["diff"]["cleared"]] == ["ALPHA TEXTILES"] and s2["diff"]["total_collected"] == 55000)
 
+    # the balance is top-ups minus what this database records; test calls never count
+    with conn:
+        for test_mode, cost, when in ((0, 9.0, "2026-09-01T10:00:00"), (1, 4.5, "2026-09-01T11:00:00"),
+                                      (0, 13.5, "2026-10-02T10:00:00")):
+            conn.execute("INSERT INTO call_attempts(party_id, status, test_mode, duration, cost, created_at, dialed_at)"
+                         " VALUES (?, 'completed', ?, ?, ?, ?, ?)", (iota["party_id"], test_mode, cost / 4.5 * 60, cost, when, when))
+    check("spent: real calls only; test calls kept apart", db.spent(conn) == (22.5, 4.5))
+    check("spent by month: real calls, newest first",
+          [(m["label"], m["calls"], m["minutes"], m["cost"]) for m in db.spend_by_month(conn)]
+          == [("Oct 2026", 1, 3, 13.5), ("Sep 2026", 1, 2, 9.0)])
+
     # an old database (before per-call cost existed) upgrades itself after a backup
     old = WORK / "unit" / "old.db"
     c = db.connect(str(old))
@@ -200,9 +210,10 @@ def end_to_end() -> None:
     relay = f"http://127.0.0.1:{relay_port}"
     app = f"http://127.0.0.1:{app_port}"
     common = {"PYTHONPATH": str(ROOT), "PATH": os.environ.get("PATH", ""), "CALL_START_HOUR": "0",
-              "CALL_END_HOUR": "24", "COST_PER_MINUTE": "4.5", "PYTHONUNBUFFERED": "1"}
+              "CALL_END_HOUR": "24", "COST_PER_MINUTE": "4.5", "PYTHONUNBUFFERED": "1",
+              "MAX_CONCURRENT_CALLS": "1"}
     relay_env = {**common, "RELAY_DB_PATH": str(WORK / "relay.db"), "CLIENT_TOKEN": "client-token",
-                 "ADMIN_PASSWORD": "admin-pass", "WEBHOOK_SECRET": "hook-secret", "PUBLIC_URL": relay,
+                 "TOPUPS": "2026-09-30:10", "WEBHOOK_SECRET": "hook-secret", "PUBLIC_URL": relay,
                  "TEST_NUMBERS": "+919999999999", "SARVAM_BASE_URL": f"http://127.0.0.1:{sarvam_port}",
                  "SARVAM_API_KEY": "fake-key", "SARVAM_ORG_ID": "o", "SARVAM_WORKSPACE_ID": "w",
                  "SARVAM_APP_ID": "agent", "SARVAM_APP_VERSION": "1", "SARVAM_CONNECTION_ID": "c",
@@ -224,7 +235,6 @@ def end_to_end() -> None:
             return
         mac = requests.Session()
         mac.headers["Origin"] = app                      # what the browser sends from the dashboard
-        admin = {"Authorization": "Basic " + base64.b64encode(b"admin:admin-pass").decode()}
         client = {"Authorization": "Bearer client-token"}
 
         # --- the update channel and the installer
@@ -255,24 +265,17 @@ def end_to_end() -> None:
             r'name="party_ids" value="(\d+)".*?href="/parties/\d+">([^<]+)</a>', home, re.S)}
         check("queue: ALPHA, BETA, IOTA ready to call", sorted(ids) == ["ALPHA TEXTILES", "BETA FASHIONS", "IOTA KIDS"])
 
-        # --- the relay guards the money and the webhook
-        check("relay: no token -> refused", requests.get(relay + "/v1/balance").status_code == 401)
+        # --- the relay guards the webhook and free calls; the money is TOPUPS minus the Mac's records
+        check("relay: no token -> refused", requests.get(relay + "/v1/billing").status_code == 401)
         check("relay: webhook with the wrong secret -> 404",
               requests.post(relay + "/webhook/sarvam/guess", json={"attempt_id": "x"}).status_code == 404)
         r = requests.post(relay + "/v1/calls", headers=client, json={
             "to_number": "+919812345678", "variables": {"customer_name": "X"},
             "metadata": {"call_ref": "free-ride"}, "test_mode": True})
         check("relay: free test call to an unregistered number refused", r.status_code == 403)
-        check("Mac app: Rs 0 -> the review page blocks calling",
-              "The balance is used up" in mac.post(app + "/batches/confirm", data={"party_ids": [ids["ALPHA TEXTILES"]]}).text)
-        r = requests.post(relay + "/v1/calls", headers=client, json={
-            "to_number": "+919000000001", "variables": {"customer_name": "X"}, "metadata": {"call_ref": "no-money"}})
-        check("relay: real call at Rs 0 refused even if the Mac app is bypassed", r.status_code == 402)
-        check("relay admin: cross-site top-up refused", requests.post(
-            relay + "/admin/topups", data={"amount": "100"}, headers={**admin, "Origin": "https://evil.example"},
-            allow_redirects=False).status_code == 403)
-        r = requests.post(relay + "/admin/topups", data={"amount": "100", "note": "test"}, headers=admin)
-        check("relay admin: top-up of Rs 100", "Added" in r.text and requests.get(relay + "/v1/balance", headers=client).json()["balance"] == 100)
+        check("relay: top-ups come from its TOPUPS setting",
+              requests.get(relay + "/v1/billing", headers=client).json()["topups"] == [{"date": "2026-09-30", "amount": 10.0}])
+        check("Mac app: balance Rs 10, nothing spent yet", "Balance <strong>₹10</strong>" in mac.get(app + "/").text)
 
         # --- a real call, end to end
         r = mac.post(app + "/batches", data={"party_ids": [ids["ALPHA TEXTILES"]]})
@@ -303,11 +306,12 @@ def end_to_end() -> None:
               bool(party) and "Customer agreed to pay within five days." in party and "पाँच दिन" in party)
         check("relay deleted its copy once the Mac had it",
               _wait(lambda: requests.get(relay + "/v1/results", headers=client).json()["results"] == [], timeout=15) is True)
-        bal = requests.get(relay + "/v1/balance", headers=client).json()
-        check("67 seconds charged as 2 minutes: Rs 100 -> Rs 91, once", bal["balance"] == 91 and bal["spent"] == 9)
+        check("67 seconds charged as 2 minutes, once: Rs 10 -> Rs 1",
+              "Balance <strong>₹1</strong>" in mac.get(app + "/billing").text)
         r = requests.post(relay + "/v1/calls", headers=client, json={
             "to_number": "+919999999999", "variables": {"customer_name": "X"},
             "metadata": {"call_ref": "other-mac-1"}, "test_mode": True})
+        check("relay: free test call to a registered number accepted", r.ok)
         requests.post(f"{relay}/webhook/sarvam/hook-secret", json={
             "attempt_id": r.json().get("attempt_id"), "status": "connected", "duration": 10,
             "webhook_config": {"metadata": {"call_ref": "other-mac-1"}}})
@@ -317,16 +321,26 @@ def end_to_end() -> None:
         requests.post(relay + "/v1/results/ack", headers=client, json={"ids": [x["id"] for x in left]})
         check("Calls page shows the call and its cost", '<td class="num">₹9</td>' in mac.get(app + "/calls").text)
 
-        # --- a test call: allowed to a registered number, never charged
-        r = requests.post(relay + "/v1/calls", headers=client, json={
-            "to_number": "+919999999999", "variables": {"customer_name": "X"},
-            "metadata": {"call_ref": "test-1"}, "test_mode": True})
+        # --- the money runs out during a round (one call at a time): the rest is skipped
+        before = len(FakeSarvam.calls)
+        r = mac.post(app + "/batches", data={"party_ids": [ids["BETA FASHIONS"], ids["IOTA KIDS"]]})
+        batch = r.url.rstrip("/").rsplit("/", 1)[-1]
+        sent = _wait(lambda: len(FakeSarvam.calls) > before and FakeSarvam.calls[before])
+        check("Rs 1 left: the round starts and dials one party", "/batches/" in r.url and bool(sent))
+        if not sent:
+            return
         requests.post(f"{relay}/webhook/sarvam/hook-secret", json={
-            "attempt_id": r.json().get("attempt_id"), "status": "connected", "duration": 125,
-            "webhook_config": {"metadata": {"call_ref": "test-1"}}})
-        bal = requests.get(relay + "/v1/balance", headers=client).json()
-        check("test call to a registered number: priced, not charged",
-              r.ok and bal["balance"] == 91 and bal["test_spent"] == 13.5 + 4.5)
+            "attempt_id": f"fake-{before + 1}", "status": "connected", "duration": 67,
+            "webhook_config": sent["body"]["webhook_config"]})
+        status = _wait(lambda: (j := mac.get(f"{app}/batches/{batch}/status.json").json())["finished"] and j, timeout=40)
+        check("balance used up mid-round (Rs 1 -> -Rs 8): the other party is skipped, not dialled",
+              bool(status) and len(FakeSarvam.calls) == before + 1
+              and [a["info"] for a in status["attempts"] if a["status"] == "skipped"] == ["Balance used up: add money to continue"])
+        r = mac.post(app + "/batches", data={"party_ids": [ids["BETA FASHIONS"], ids["IOTA KIDS"]]})
+        check("below Rs 0: a new round is refused", "The balance is used up" in r.text
+              and len(FakeSarvam.calls) == before + 1)
+        check("Balance page: Rs 10 added, Rs 18 spent, -Rs 8 left",
+              all(x in mac.get(app + "/billing").text for x in ("₹10", "₹18", "−₹8")))
     finally:
         for p in procs:
             p.terminate()
@@ -358,6 +372,15 @@ def relay_hours() -> None:
     check("TEST_NUMBERS accepted in any common format",
           {relay._e164(n) for n in ("+919876543210", "9876543210", "98765 43210", "+91 98765-43210", "919876543210")}
           == {"+919876543210"})
+    topups, problem = relay.parse_topups("2026-10-05:5000, 2026-11-02:3000.50,2026-11-03:-500")
+    check("TOPUPS: date:amount list, newest first, negative corrects",
+          problem is None and [t["amount"] for t in topups] == [-500, 3000.5, 5000])
+    check("TOPUPS: empty means nothing added", relay.parse_topups("") == ([], None))
+    check("TOPUPS: any typo makes the whole list unusable, never credit",
+          all(relay.parse_topups(f"2026-10-05:5000, {bad}") == ([], relay.parse_topups(f"2026-10-05:5000, {bad}")[1])
+              and relay.parse_topups(f"2026-10-05:5000, {bad}")[1]
+              for bad in ("2026-10-06:5,000", "5000", "2026-10-06:", "2026-10-06:nan", "2026-10-06:0",
+                          "2026-13-01:100", "2026-10-06:₹500")))
 
 
 def bundle_and_updater() -> None:

@@ -1,44 +1,43 @@
 """The relay: the only part of the system on the internet. Runs on Render.
 
-It exists so the owner's Mac never holds the Sarvam key or the balance:
+It exists so the owner's Mac never holds the Sarvam key:
   - places calls for the Mac app (POST /v1/calls), with the Sarvam key it alone holds
   - receives Sarvam's end-of-call webhooks at a fixed URL with a secret in the path
-  - keeps each result in an inbox until the Mac collects it, then deletes it
-  - keeps the billing ledger: top-ups (added by you on /admin) and the cost of each call
-  - refuses real calls when the balance is used up or outside calling hours (IST)
+  - keeps each result in an inbox until the Mac collects it, then deletes it, and prices each call
+  - tells the Mac the top-ups (TOPUPS, a setting you edit on Render) and the price per minute.
+    The Mac keeps the cost of each call and enforces the balance: Render's free plan wipes this
+    relay's files on every restart, so nothing here may matter for money.
+  - refuses real calls outside calling hours (IST), and free test calls to unregistered numbers
   - serves the Mac app's code (GET /v1/app/bundle) and its one-time installer (GET /install.sh).
     Render deploys only commits that passed checks.py, so the Mac only ever updates to those.
 
-What it stores: call ids, lengths and costs, top-ups, and results only until the Mac
-collects them (or INBOX_RETENTION_DAYS). No party names, phone numbers or amounts are kept.
+What it stores: call ids, lengths and costs, and results only until the Mac collects them
+(or INBOX_RETENTION_DAYS). No party names, phone numbers or amounts are kept. A restart loses
+all of it; only results not yet collected matter, and those calls show "no result" on the Mac.
 
 Run locally:  uvicorn relay.app:app --port 8090      (from the repo root)
 On Render:    see render.yaml
 """
 from __future__ import annotations
-import base64
 import functools
 import hashlib
 import hmac
-import html
 import io
 import json
 import logging
 import math
 import os
 import re
-import secrets
 import sqlite3
 import sys
 import zipfile
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))                                       # shared voice.py at the repo root
@@ -65,9 +64,28 @@ def _e164(raw: str) -> str:
     return "+" + digits if digits else ""
 
 
+def parse_topups(raw: str) -> tuple[list[dict], str | None]:
+    """TOPUPS: 'date:amount' entries, comma-separated: '2026-10-05:5000, 2026-11-02:3000'.
+
+    A negative amount corrects a mistake. Any entry that doesn't parse makes the whole list
+    unusable (returned as the problem), so a typo can never hand out credit.
+    """
+    topups = []
+    for entry in filter(None, (e.strip() for e in raw.split(","))):
+        day, _, amount = entry.partition(":")
+        try:
+            when, value = date.fromisoformat(day.strip()), round(float(amount), 2)
+        except ValueError:
+            return [], f"{entry!r} isn't date:amount, e.g. 2026-10-05:5000 (no commas inside amounts)"
+        if not (math.isfinite(value) and 0 < abs(value) < 10_00_000):
+            return [], f"{entry!r}: the amount must be non-zero and under 10 lakh"
+        topups.append({"date": when.isoformat(), "amount": value})
+    return sorted(topups, key=lambda t: t["date"], reverse=True), None
+
+
 DB_PATH = _env("RELAY_DB_PATH", "relay.db")
 CLIENT_TOKEN = _env("CLIENT_TOKEN")              # the Mac app's key
-ADMIN_PASSWORD = _env("ADMIN_PASSWORD")          # yours, for /admin
+TOPUPS, TOPUPS_PROBLEM = parse_topups(_env("TOPUPS"))
 WEBHOOK_SECRET = _env("WEBHOOK_SECRET")          # in the webhook URL given to Sarvam
 PUBLIC_URL = (_env("PUBLIC_URL") or _env("RENDER_EXTERNAL_URL")).rstrip("/")
 TEST_NUMBERS = {_e164(n) for n in _env("TEST_NUMBERS").split(",") if n.strip()}
@@ -86,7 +104,7 @@ CREATE TABLE IF NOT EXISTS calls (
     test_mode INTEGER NOT NULL,
     status TEXT NOT NULL,              -- starting | dialing | completed | failed
     duration REAL,
-    cost REAL,                         -- charged to the balance unless test_mode
+    cost REAL,                         -- the price; the Mac keeps the balance
     created_at TEXT NOT NULL,
     completed_at TEXT
 );
@@ -96,12 +114,6 @@ CREATE TABLE IF NOT EXISTS inbox (
     payload TEXT NOT NULL,             -- Sarvam's webhook, held until the Mac collects it
     cost REAL,
     received_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS topups (
-    id INTEGER PRIMARY KEY,
-    amount REAL NOT NULL,              -- negative corrects a mistake
-    note TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
 );
 """
 
@@ -129,15 +141,6 @@ def call_cost(duration: float | None) -> float:
     return round(minutes * COST_PER_MINUTE, 2)
 
 
-def balance(conn) -> dict:
-    added = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM topups").fetchone()[0]
-    spent, test_spent = conn.execute(
-        "SELECT COALESCE(SUM(CASE WHEN test_mode=0 THEN cost END), 0),"
-        " COALESCE(SUM(CASE WHEN test_mode=1 THEN cost END), 0) FROM calls").fetchone()
-    return {"balance": round(added - spent, 2), "added": round(added, 2), "spent": round(spent, 2),
-            "test_spent": round(test_spent, 2), "cost_per_minute": COST_PER_MINUTE}
-
-
 def within_calling_hours(at: datetime | None = None) -> bool:
     at = (at or now_ist()).astimezone(IST)
     return CALL_START_HOUR <= at.hour < CALL_END_HOUR
@@ -147,11 +150,12 @@ def within_calling_hours(at: datetime | None = None) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     connect().close()
-    missing = [k for k, v in {"CLIENT_TOKEN": CLIENT_TOKEN, "ADMIN_PASSWORD": ADMIN_PASSWORD,
-                              "WEBHOOK_SECRET": WEBHOOK_SECRET, "PUBLIC_URL/RENDER_EXTERNAL_URL": PUBLIC_URL}.items()
-               if not v]
+    missing = [k for k, v in {"CLIENT_TOKEN": CLIENT_TOKEN, "WEBHOOK_SECRET": WEBHOOK_SECRET,
+                              "PUBLIC_URL/RENDER_EXTERNAL_URL": PUBLIC_URL}.items() if not v]
     if missing:
         log.warning("not configured: %s", ", ".join(missing))
+    if TOPUPS_PROBLEM:
+        log.warning("TOPUPS has a mistake, so real calls are blocked: %s", TOPUPS_PROBLEM)
     yield
 
 
@@ -217,8 +221,6 @@ def start_call(request: Request, body: dict):
         else:
             if not within_calling_hours():
                 return JSONResponse({"error": "outside calling hours"}, status_code=409)
-            if balance(conn)["balance"] <= 0:
-                return JSONResponse({"error": "balance_used_up"}, status_code=402)
         try:
             with conn:
                 row_id = conn.execute(
@@ -274,7 +276,7 @@ async def sarvam_webhook(secret: str, request: Request):
             log.warning("webhook for an unknown call (attempt_id=%r)", attempt_id)
             return {"ok": True, "matched": False}
         if row["status"] == "completed":
-            return {"ok": True, "matched": True, "duplicate": True}     # Sarvam retried: never charge twice
+            return {"ok": True, "matched": True, "duplicate": True}     # Sarvam retried: one result per call
         duration = float(payload.get("duration") or 0)
         cost = call_cost(duration)
         with conn:
@@ -332,40 +334,12 @@ def ack(request: Request, body: dict):
         conn.close()
 
 
-@app.get("/v1/balance")
-def get_balance(request: Request):
-    if not _client_ok(request):
-        return _denied()
-    conn = connect()
-    try:
-        return balance(conn)
-    finally:
-        conn.close()
-
-
-def _months(conn) -> list[dict]:
-    months: dict[str, dict] = {}
-    for r in conn.execute("SELECT created_at, duration, cost FROM calls WHERE test_mode=0 AND status='completed'"
-                          " ORDER BY created_at DESC"):
-        key = r["created_at"][:7]
-        m = months.setdefault(key, {"label": datetime.strptime(key, "%Y-%m").strftime("%b %Y"),
-                                    "calls": 0, "minutes": 0, "cost": 0.0})
-        m["calls"] += 1
-        m["minutes"] += math.ceil(r["duration"] / 60) if r["duration"] else 0
-        m["cost"] = round(m["cost"] + (r["cost"] or 0), 2)
-    return list(months.values())
-
-
 @app.get("/v1/billing")
 def billing(request: Request):
+    """Top-ups and the price. The Mac subtracts the cost of the calls it recorded to get the balance."""
     if not _client_ok(request):
         return _denied()
-    conn = connect()
-    try:
-        topups = [dict(r) for r in conn.execute("SELECT amount, note, created_at FROM topups ORDER BY id DESC LIMIT 50")]
-        return {**balance(conn), "topups": topups, "months": _months(conn)}
-    finally:
-        conn.close()
+    return {"topups": TOPUPS, "problem": TOPUPS_PROBLEM, "cost_per_minute": COST_PER_MINUTE}
 
 
 # ------------------------------------------------------- Mac app updates
@@ -416,107 +390,6 @@ def install_script():
     """Public on purpose: the script holds no secrets; it asks for the token when run."""
     text = (REPO / "mac" / "install.sh").read_text().replace("__RELAY_URL__", PUBLIC_URL)
     return Response(text, media_type="text/x-shellscript")
-
-
-# -------------------------------------------------------------------- admin
-def _admin_ok(request: Request) -> bool:
-    auth = request.headers.get("authorization", "")
-    if not (ADMIN_PASSWORD and auth.startswith("Basic ")):
-        return False
-    try:
-        _, _, password = base64.b64decode(auth[6:]).decode().partition(":")
-    except ValueError:
-        return False
-    return hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode())
-
-
-def _ask_login() -> HTMLResponse:
-    return HTMLResponse("Login required", status_code=401, headers={"WWW-Authenticate": 'Basic realm="Aura relay"'})
-
-
-def _same_origin(request: Request) -> bool:
-    """Basic-auth credentials ride along on cross-site form posts, so check where a POST came from."""
-    origin = request.headers.get("origin") or request.headers.get("referer") or ""
-    own = f"{request.url.scheme}://{request.url.netloc}"
-    return not origin or origin == own or origin.startswith(own + "/") or (PUBLIC_URL and origin.startswith(PUBLIC_URL))
-
-
-def _money(v: float) -> str:
-    v = round(v or 0, 2)
-    whole, paise = divmod(round(abs(v) * 100), 100)
-    s = str(whole)
-    if len(s) > 3:
-        head, tail = s[:-3], s[-3:]
-        parts = []
-        while len(head) > 2:
-            parts.insert(0, head[-2:]); head = head[:-2]
-        s = ",".join([head] + parts) + "," + tail
-    return ("−" if v < 0 else "") + "₹" + s + (f".{paise:02d}" if paise else "")
-
-
-@app.get("/admin", response_class=HTMLResponse)
-def admin(request: Request, msg: str = ""):
-    if not _admin_ok(request):
-        return _ask_login()
-    conn = connect()
-    try:
-        b = balance(conn)
-        topups = conn.execute("SELECT * FROM topups ORDER BY id DESC LIMIT 20").fetchall()
-        calls = conn.execute("SELECT * FROM calls ORDER BY id DESC LIMIT 30").fetchall()
-        waiting = conn.execute("SELECT COUNT(*) FROM inbox").fetchone()[0]
-    finally:
-        conn.close()
-    e = html.escape
-    rows_t = "".join(f"<tr><td>{e(t['created_at'][:16].replace('T', ' '))}</td><td class=n>{_money(t['amount'])}</td>"
-                     f"<td>{e(t['note'])}</td></tr>" for t in topups) or "<tr><td colspan=3>None yet</td></tr>"
-    rows_c = "".join(f"<tr><td>{e(c['created_at'][:16].replace('T', ' '))}</td><td>{e(c['status'])}"
-                     f"{' (test)' if c['test_mode'] else ''}</td><td class=n>{round(c['duration'] or 0)}s</td>"
-                     f"<td class=n>{_money(c['cost'] or 0)}</td></tr>" for c in calls) or "<tr><td colspan=4>None yet</td></tr>"
-    notice = f"<p class=msg>{e(msg)}</p>" if msg else ""
-    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Aura relay admin</title>
-<style>body{{font:15px/1.5 system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1c2530}}
-h1{{font-size:1.5rem}} .fig{{font-size:2rem;font-weight:700}} table{{width:100%;border-collapse:collapse;margin:.5rem 0 2rem}}
-td,th{{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #e1e6ec}} .n{{text-align:right;font-variant-numeric:tabular-nums}}
-form{{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0 2rem}} input{{padding:.45rem;font:inherit}}
-button{{padding:.45rem 1rem;font:inherit;font-weight:600;background:#5a3e9e;color:#fff;border:0;border-radius:6px}}
-.msg{{background:#e5f2ea;padding:.5rem .75rem;border-radius:6px}} .muted{{color:#7a8594}}</style>
-<h1>Aura relay</h1>{notice}
-<div class=fig>{_money(b['balance'])}</div>
-<p class=muted>Balance · added {_money(b['added'])} · spent {_money(b['spent'])} · test calls (not charged)
-{_money(b['test_spent'])} · {waiting} result(s) waiting for the Mac · {_money(COST_PER_MINUTE)}/started minute</p>
-<h2>Add money</h2>
-<form method=post action=/admin/topups>
-<input name=amount inputmode=decimal placeholder="Amount in ₹" required>
-<input name=note placeholder="Note, e.g. UPI ref" size=30>
-<button>Add</button></form>
-<h2>Top-ups</h2><table><tr><th>When</th><th class=n>Amount</th><th>Note</th></tr>{rows_t}</table>
-<h2>Recent calls</h2><table><tr><th>When</th><th>Status</th><th class=n>Length</th><th class=n>Cost</th></tr>{rows_c}</table>"""
-
-
-@app.post("/admin/topups")
-def add_topup(request: Request, amount: str = Form(""), note: str = Form("")):
-    if not _admin_ok(request):
-        return _ask_login()
-    if not _same_origin(request):
-        return JSONResponse({"error": "cross-site request refused"}, status_code=403)
-    try:
-        value = round(float(amount.replace(",", "").replace("₹", "")), 2)
-    except ValueError:
-        return RedirectResponse("/admin?msg=" + quote("Not an amount"), status_code=303)
-    if value == 0 or abs(value) > 10_00_000:
-        return RedirectResponse("/admin?msg=" + quote("The amount must be non-zero and under 10 lakh"),
-                                status_code=303)
-    conn = connect()
-    try:
-        with conn:
-            conn.execute("INSERT INTO topups(amount, note, created_at) VALUES (?,?,?)",
-                         (value, note.strip()[:200], _ts()))
-    finally:
-        conn.close()
-    log.info("top-up %s (%s)", value, note.strip()[:200])
-    return RedirectResponse("/admin?msg=" + quote(f"{'Added' if value > 0 else 'Removed'} {_money(abs(value))}"),
-                            status_code=303)
 
 
 if __name__ == "__main__":

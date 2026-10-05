@@ -2,38 +2,28 @@
 # In Render: New > Blueprint > choose this repository. Values marked `sync: false` are
 # secrets: Render asks for them once and they never go into git.
 #
-# FREE TEST VERSION: no card needed, but NOT fit for real customers:
-#   - no disk: the balance, top-ups and any uncollected results are wiped whenever the
-#     relay restarts (every deploy, and every time it wakes from sleep)
-#   - it sleeps after ~15 minutes without requests (a running Mac app polls it, which keeps
-#     it awake); a call result arriving while it sleeps waits ~1 minute for it to wake
-#
-# TO GO LIVE (needs a card on file): change `plan: free` to `plan: starter`, and uncomment
-# the `disk:` block and the RELAY_DB_PATH variable below. Push, and Render applies it.
+# Free plan, no card. Its files are wiped on every restart (each deploy, each settings change,
+# waking from sleep), so it keeps nothing that matters: the top-ups are the TOPUPS setting, and
+# each call's cost is kept on the owner's Mac. A restart loses only results that hadn't reached
+# the Mac yet; those calls show "no result".
 services:
   - type: web
     name: aura-relay
     runtime: python
     region: singapore          # closest Render region to India
-    plan: free                 # live: starter (always on)
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn relay.app:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     autoDeployTrigger: checksPass   # deploy a push only after the GitHub checks pass
-    # disk:                    # live: keeps the ledger and the inbox across restarts
-    #   name: relay-data
-    #   mountPath: /var/data
-    #   sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.4
-      # - key: RELAY_DB_PATH   # live: store the ledger on the disk
-      #   value: /var/data/relay.db
       - key: CLIENT_TOKEN
         generateValue: true
       - key: WEBHOOK_SECRET
         generateValue: true
-      - key: ADMIN_PASSWORD
+      - key: TOPUPS            # money added: 2026-10-05:5000, 2026-11-02:3000 (negative corrects)
         sync: false
       - key: TEST_NUMBERS
         sync: false

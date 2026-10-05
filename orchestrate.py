@@ -11,7 +11,6 @@ import config
 import db
 import extract
 import history
-import relay_client
 import schedule as s
 import spoken
 import voice
@@ -58,7 +57,7 @@ def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str) ->
     """Dial a queued attempt through the relay; returns Sarvam's attempt_id.
 
     test_number: "" for a real call, otherwise every call goes to that number.
-    Raises on failure (the attempt is marked skipped for a used-up balance, else failed).
+    Raises on failure (the attempt is marked failed).
     """
     rows = db.current_rows(conn, attempt["party_id"])
     if not rows:
@@ -83,10 +82,6 @@ def dispatch(conn, attempt: dict, provider: voice.Provider, test_number: str) ->
                     dialed_at=datetime.now().isoformat(timespec="seconds"))
     try:
         attempt_id = provider.start_call(req)
-    except relay_client.BalanceUsedUp:
-        db.mark_attempt(conn, attempt["id"], status="skipped", skip_reason="balance_used_up",
-                        completed_at=datetime.now().isoformat(timespec="seconds"))
-        raise
     except Exception as e:
         db.mark_attempt(conn, attempt["id"], status="failed", error=str(e)[:2000],
                         completed_at=datetime.now().isoformat(timespec="seconds"))

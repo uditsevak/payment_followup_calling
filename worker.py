@@ -77,10 +77,12 @@ def run(batch_id: int, provider: voice.Provider, sleep=time.sleep, clock=datetim
             if reasons:
                 db.skip_attempt(conn, att["id"], ",".join(reasons), now)
                 continue
+            # the balance is enforced here, not on the relay; re-checked before every real call
+            if not test_number and ((b := relay_client.balance()) is None or b["balance"] <= 0):
+                db.skip_attempt(conn, att["id"], "balance_used_up" if b else "balance_unknown", now)
+                continue
             try:
                 orchestrate.dispatch(conn, att, provider, test_number=test_number)
-            except relay_client.BalanceUsedUp:            # the relay refused: attempt marked skipped
-                log.info("batch %s: balance used up, attempt %s skipped", batch_id, att["id"])
             except Exception as e:                        # attempt already marked failed
                 log.warning("batch %s: attempt %s failed to dial: %s", batch_id, att["id"], e)
             sleep(DIAL_GAP_SECONDS)
